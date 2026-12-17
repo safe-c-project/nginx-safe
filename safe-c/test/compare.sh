@@ -1,0 +1,21 @@
+#!/bin/bash
+# Fetch every test MP4 with several start/end ranges through plain nginx (:18080) and
+# Safe C nginx (:18081) and compare the bytes. Prints one table row per file.
+set -uo pipefail
+T=$(cd "$(dirname "$0")" && pwd); OUT=$T/out; mkdir -p "$OUT"
+"$T/serve.sh" plain 18080; "$T/serve.sh" safe 18081
+RANGES=("" "start=0" "start=1.5" "start=5" "end=3" "start=2&end=7.25" "start=10&end=11" "start=19.9" "start=100" "end=0.5" "start=3.333&end=3.334")
+total=0; same=0
+for f in "$T"/www/*.mp4; do
+  b=$(basename "$f"); row="$b"
+  for q in "${RANGES[@]}"; do
+    a=$(curl -s -o "$OUT/p" -w "%{http_code}" "http://127.0.0.1:18080/$b?$q")
+    c=$(curl -s -o "$OUT/s" -w "%{http_code}" "http://127.0.0.1:18081/$b?$q")
+    total=$((total+1))
+    if [ "$a" = "$c" ] && cmp -s "$OUT/p" "$OUT/s"; then same=$((same+1)); row="$row | $a ok"; else row="$row | $a/$c DIFF"; fi
+  done
+  echo "$row"
+done
+echo "match $same/$total"
+"$T/serve.sh" plain 18080 stop; "$T/serve.sh" safe 18081 stop
+grep -h "signal\|Bounds" "$T"/run/*/logs/error.log | head
