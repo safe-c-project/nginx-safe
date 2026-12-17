@@ -10,6 +10,12 @@
 #include_next <ngx_http.h>
 #pragma clang safe_c types
 
+/* from ngx_string.h: data holds len bytes */
+typedef struct {
+    size_t      len;
+    u_char     *__counted_by(len) data;
+} ngx_str_t;
+
 /* pos..last is the data; start..end the whole buffer. A file buffer (in_file) leaves
    both pairs null, so each pair is nullable together. */
 struct ngx_buf_s {

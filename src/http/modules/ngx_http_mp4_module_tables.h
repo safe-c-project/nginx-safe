@@ -10,8 +10,10 @@
 
 
 /*
- * ngx_http_mp4_name(ngx_http_mp4_name_mp4) casts a string literal, and with bounds checking on that cast in a
- * static initializer is not a constant; the names are arrays instead.
+ * ngx_string("mp4") casts a string literal to u_char *, and in a static
+ * initializer that cast is not a constant when the field is
+ * __counted_by(len), as ngx_str_t's data is in safe-c/types/ngx_http.h;
+ * the names are arrays instead.
  */
 static u_char  ngx_http_mp4_name_mp4[] = "mp4";
 static u_char  ngx_http_mp4_name_buffer_size[] = "mp4_buffer_size";

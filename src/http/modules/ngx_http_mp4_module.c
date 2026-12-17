@@ -383,8 +383,8 @@ static char *_Nullable ngx_http_mp4_merge_conf(ngx_conf_t *cf, void *parent, voi
 
 
 /*
- * Safe C: nginx hands the module its configuration, its traks array and
- * ngx_str_t strings as void * or as pointers without a length. These small
+ * Safe C: nginx hands the module its configuration and its traks array
+ * as void * or as pointers without a length. These small
  * __unsafe functions are the only places that convert them; each is listed
  * in safe-c/PORT.md.
  */
@@ -401,14 +401,6 @@ __unsafe static ngx_http_mp4_conf_t *
 ngx_http_mp4_loc_conf(ngx_http_request_t *r)
 {
     return ((void **__unsafe_indexable) r->loc_conf)[ngx_http_mp4_module.ctx_index];
-}
-
-
-/* ngx_str_t is an anonymous typedef, so a types file cannot give data its length */
-__unsafe static u_char *__bidi_indexable
-ngx_http_mp4_str_data(ngx_str_t *s)
-{
-    return __unsafe_forge_bidi_indexable(u_char *, s->data, s->len);
 }
 
 
@@ -531,7 +523,7 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
         return NGX_HTTP_NOT_ALLOWED;
     }
 
-    if (ngx_http_mp4_str_data(&r->uri)[r->uri.len - 1] == '/') {
+    if (r->uri.data[r->uri.len - 1] == '/') {
         return NGX_DECLINED;
     }
 
@@ -548,7 +540,9 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
 
     log = r->connection->log;
 
+    /* Safe C: data is counted by len, so both are set; len only shrinks here */
     path.len = last - path.data;
+    path.data = path.data;
 
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
                    "http mp4 filename: \"%V\"", &path);
@@ -631,12 +625,12 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
              * after dot so a custom function is used instead of ngx_atofp().
              */
 
-            start = ngx_http_mp4_atofp(ngx_http_mp4_str_data(&value), value.len, 3);
+            start = ngx_http_mp4_atofp(value.data, value.len, 3);
         }
 
         if (ngx_http_arg(r, end_arg, 3, &value) == NGX_OK) {
 
-            end = ngx_http_mp4_atofp(ngx_http_mp4_str_data(&value), value.len, 3);
+            end = ngx_http_mp4_atofp(value.data, value.len, 3);
 
             if (end > 0) {
                 if (start < 0) {
@@ -2224,14 +2218,10 @@ ngx_http_mp4_update_edts_atom(ngx_http_mp4_file_t *mp4,
     ngx_mp4_set_16value(elst_atom->media_rate, 1);
     ngx_mp4_set_16value(elst_atom->reserved, 0);
 
-    /*
-     * Safe C: set through trak, as the bounds check reads two pairs of
-     * atom->pos, atom->last assignments as one when atom is reassigned between
-     */
     atom = &trak->elst_atom_buf;
     atom->temporary = 1;
-    trak->elst_atom_buf.pos = (u_char *) elst_atom;
-    trak->elst_atom_buf.last = (u_char *) elst_atom + sizeof(ngx_mp4_elst_atom_t);
+    atom->pos = (u_char *) elst_atom;
+    atom->last = (u_char *) elst_atom + sizeof(ngx_mp4_elst_atom_t);
 
     trak->out[NGX_HTTP_MP4_ELST_ATOM].buf = atom;
 
