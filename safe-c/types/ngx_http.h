@@ -19,16 +19,16 @@ typedef struct {
 /* pos..last is the data; start..end the whole buffer. A file buffer (in_file) leaves
    both pairs null, so each pair is nullable together. */
 struct ngx_buf_s {
-    u_char          *__ended_by(last) pos;
-    u_char          *last;
+    u_char          *__ended_by(last) _In_pool pos;
+    u_char          *_In_pool last;
     off_t            file_pos;
     off_t            file_last;
 
-    u_char          *__ended_by(end) start;
-    u_char          *end;
+    u_char          *__ended_by(end) _In_pool start;
+    u_char          *_In_pool end;
     ngx_buf_tag_t    tag;
-    ngx_file_t      *_Nullable file;
-    ngx_buf_t       *_Nullable shadow;
+    ngx_file_t      *_Nullable _In_pool file;
+    ngx_buf_t       *_Nullable _In_pool shadow;
 
     unsigned         temporary:1;
     unsigned         memory:1;
@@ -45,11 +45,11 @@ struct ngx_buf_s {
 };
 
 struct ngx_chain_s {
-    ngx_buf_t    *_Nullable buf;
-    ngx_chain_t  *_Nullable next;
+    ngx_buf_t    *_Nullable _In_pool buf;
+    ngx_chain_t  *_Nullable _In_pool next;
 };
 
-void *_Nullable ngx_palloc(ngx_pool_t *pool, size_t size) __attribute__((alloc_size(2)));
-void *_Nullable ngx_pnalloc(ngx_pool_t *pool, size_t size) __attribute__((alloc_size(2)));
-void *_Nullable ngx_pcalloc(ngx_pool_t *pool, size_t size) __attribute__((alloc_size(2)));
+void *_Nullable _In_pool ngx_palloc(ngx_pool_t *pool, size_t size) __attribute__((malloc, alloc_size(2)));
+void *_Nullable _In_pool ngx_pnalloc(ngx_pool_t *pool, size_t size) __attribute__((malloc, alloc_size(2)));
+void *_Nullable _In_pool _Zeroed ngx_pcalloc(ngx_pool_t *pool, size_t size) __attribute__((malloc, alloc_size(2)));
 #endif
