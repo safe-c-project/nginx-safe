@@ -34,7 +34,8 @@ if [ $V = safe ]; then
   perl -0pi -e 's{\$\(CC\) -c \$\(CFLAGS\) \$\(CORE_INCS\) \\\n(\t\t-o objs-safe/src/core/ngx_file\.o)}{\$(CC) -c \$(CFLAGS) -fsafe-c \$(SAFE_C_FLAGS) -I safe-c/types \$(subst -I ,-isystem ,\$(CORE_INCS)) \\\n$1}' objs-$V/Makefile
   [ $(grep -c -- '-fsafe-c' objs-$V/Makefile) = 2 ] || { echo "rule rewrite failed"; exit 1; }
 fi
-# Ownership is off for this file: nginx keeps pool memory in struct fields (see PORT.md).
-SAFE_C_FLAGS=${SAFE_C_FLAGS--mllvm -safe-c-ownership=false}
+# Ownership checking is on. SAFE_C_FLAGS="-mllvm -safe-c-ownership=false" is a reduced mode: without
+# ownership an integer passed where a variadic %V reads a pointer, or a void * callback cast, is not refused.
+SAFE_C_FLAGS=${SAFE_C_FLAGS-}
 # CC on the command line so a changed SAFECC takes effect without configuring again.
 make -j8 -f objs-$V/Makefile CC="$CC" SAFE_C_FLAGS="$SAFE_C_FLAGS"
