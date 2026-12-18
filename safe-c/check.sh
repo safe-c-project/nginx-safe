@@ -5,7 +5,7 @@
 cd "$(dirname "$0")/.."
 SAFECC=${SAFECC:-$HOME/git/llvm-project/.claude/worktrees/agent-ab6f427773b241060/build.noindex/bin/clang}
 export SDKROOT=${SDKROOT:-$(xcrun --show-sdk-path)}
-FILES=${SAFE_C_FILES:-src/core/ngx_file.c src/http/modules/ngx_http_mp4_module.c}
+FILES=${SAFE_C_FILES:-src/core/ngx_file.c src/http/modules/ngx_http_mp4_module.c src/mail/ngx_mail_auth_http_module.c}
 exec $SAFECC -fsyntax-only -fsafe-c -ferror-limit=0 -pipe -O -Wall -Wextra -Wpointer-arith -Wconditional-uninitialized \
   -Wno-unused-parameter -Wno-deprecated-declarations -Werror -I safe-c/types \
   -isystem src/core -isystem src/event -isystem src/event/modules -isystem src/event/quic -isystem src/os/unix \
