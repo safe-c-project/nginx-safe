@@ -435,9 +435,81 @@ ngx_http_mp4_free(ngx_http_request_t *r, ngx_http_mp4_file_t *mp4)
 
 /*
  * ngx_log_error is variadic and reads its arguments by nginx's own format
- * codes. Each helper below fixes the argument types for the messages that
- * use them: fmt is a literal at every call, with the conversions named here.
+ * codes, so checked code never passes it a format: it passes a message id, and
+ * the helper picks the format, whose conversions match the arguments it adds.
  */
+
+/* formats with one %s: the file name */
+typedef enum {
+    NGX_HTTP_MP4_MSG_NO_TRAK,
+    NGX_HTTP_MP4_MSG_NO_MDAT,
+    NGX_HTTP_MP4_MSG_NO_DATA_IN_RANGE,
+    NGX_HTTP_MP4_MSG_START_TIME_OUT_MDAT,
+    NGX_HTTP_MP4_MSG_FILE_TRUNCATED,
+    NGX_HTTP_MP4_MSG_DUPLICATE_FTYP,
+    NGX_HTTP_MP4_MSG_DUPLICATE_MOOV,
+    NGX_HTTP_MP4_MSG_DUPLICATE_MDAT,
+    NGX_HTTP_MP4_MSG_DUPLICATE_MVHD,
+    NGX_HTTP_MP4_MSG_MVHD_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_START_TIME_EXCEEDS_FILE_DURATION,
+    NGX_HTTP_MP4_MSG_COMPRESSED_MOOV_ATOM_NOT_SUPPORTED,
+    NGX_HTTP_MP4_MSG_TKHD_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_DUPLICATE_TKHD,
+    NGX_HTTP_MP4_MSG_DUPLICATE_MDIA,
+    NGX_HTTP_MP4_MSG_MDHD_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_DUPLICATE_MDHD,
+    NGX_HTTP_MP4_MSG_DUPLICATE_HDLR,
+    NGX_HTTP_MP4_MSG_DUPLICATE_MINF,
+    NGX_HTTP_MP4_MSG_DUPLICATE_VMHD_SMHD,
+    NGX_HTTP_MP4_MSG_DUPLICATE_DINF,
+    NGX_HTTP_MP4_MSG_DUPLICATE_STBL,
+    NGX_HTTP_MP4_MSG_STSD_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_DUPLICATE_STSD,
+    NGX_HTTP_MP4_MSG_STTS_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_DUPLICATE_STTS,
+    NGX_HTTP_MP4_MSG_NO_STTS,
+    NGX_HTTP_MP4_MSG_START_TIME_OUT_STTS_SAMPLES,
+    NGX_HTTP_MP4_MSG_ZERO_SYNC_SAMPLE,
+    NGX_HTTP_MP4_MSG_STSS_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_DUPLICATE_STSS,
+    NGX_HTTP_MP4_MSG_CTTS_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_DUPLICATE_CTTS,
+    NGX_HTTP_MP4_MSG_STSC_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_DUPLICATE_STSC,
+    NGX_HTTP_MP4_MSG_NO_STSC,
+    NGX_HTTP_MP4_MSG_ZERO_NUMBER_OF_ENTRIES_STSC,
+    NGX_HTTP_MP4_MSG_UNORDERED_STSC_CHUNKS,
+    NGX_HTTP_MP4_MSG_ZERO_NUMBER_OF_SAMPLES,
+    NGX_HTTP_MP4_MSG_ZERO_CHUNK,
+    NGX_HTTP_MP4_MSG_STSZ_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_DUPLICATE_STSZ,
+    NGX_HTTP_MP4_MSG_START_TIME_OUT_STSZ_SAMPLES,
+    NGX_HTTP_MP4_MSG_TOO_LARGE_START_SAMPLES_SIZE,
+    NGX_HTTP_MP4_MSG_END_TIME_OUT_STSZ_SAMPLES,
+    NGX_HTTP_MP4_MSG_TOO_LARGE_END_SAMPLES_SIZE,
+    NGX_HTTP_MP4_MSG_STCO_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_DUPLICATE_STCO_CO64,
+    NGX_HTTP_MP4_MSG_NO_STCO,
+    NGX_HTTP_MP4_MSG_START_TIME_OUT_STCO_CHUNKS,
+    NGX_HTTP_MP4_MSG_TOO_LARGE_CHUNK_OFFSET,
+    NGX_HTTP_MP4_MSG_END_TIME_OUT_STCO_CHUNKS,
+    NGX_HTTP_MP4_MSG_CO64_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_NO_CO64,
+    NGX_HTTP_MP4_MSG_START_TIME_OUT_CO64_CHUNKS,
+    NGX_HTTP_MP4_MSG_END_TIME_OUT_CO64_CHUNKS,
+    NGX_HTTP_MP4_NMSG
+} ngx_http_mp4_msg_e;
+
+
+/* formats with %s then %uL: the file name and a size */
+typedef enum {
+    NGX_HTTP_MP4_MSG_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_ATOM_TOO_LARGE,
+    NGX_HTTP_MP4_MSG_FTYP_ATOM_TOO_LARGE,
+    NGX_HTTP_MP4_MSG_MOOV_ATOM_TOO_LARGE,
+    NGX_HTTP_MP4_NSIZE_MSG
+} ngx_http_mp4_size_msg_e;
+
 
 /* __unsafe is for the ownership rules; with ownership off (build.sh) nothing else
    in these bodies needs it, so -Wunused-unsafe would fire */
@@ -446,21 +518,156 @@ ngx_http_mp4_free(ngx_http_request_t *r, ngx_http_mp4_file_t *mp4)
 #pragma clang diagnostic ignored "-Wunused-unsafe"
 #endif
 
-/* fmt has one %s: the file name */
 __unsafe static void
-ngx_http_mp4_log_name(ngx_http_mp4_file_t *mp4, const char *fmt)
+ngx_http_mp4_log_name(ngx_http_mp4_file_t *mp4, ngx_http_mp4_msg_e msg)
 {
-    ngx_log_error(NGX_LOG_ERR, mp4->file->log, 0, fmt, mp4->file->name.data);
+    static const char *const  fmt[NGX_HTTP_MP4_NMSG] = {
+        [NGX_HTTP_MP4_MSG_NO_TRAK] =
+            "no mp4 trak atoms were found in \"%s\"",
+        [NGX_HTTP_MP4_MSG_NO_MDAT] =
+            "no mp4 mdat atom was found in \"%s\"",
+        [NGX_HTTP_MP4_MSG_NO_DATA_IN_RANGE] =
+            "no data between start time and end time in \"%s\"",
+        [NGX_HTTP_MP4_MSG_START_TIME_OUT_MDAT] =
+            "start time is out mp4 mdat atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_FILE_TRUNCATED] =
+            "\"%s\" mp4 file truncated",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_FTYP] =
+            "duplicate mp4 ftyp atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_MOOV] =
+            "duplicate mp4 moov atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_MDAT] =
+            "duplicate mp4 mdat atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_MVHD] =
+            "duplicate mp4 mvhd atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_MVHD_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 mvhd atom too small",
+        [NGX_HTTP_MP4_MSG_START_TIME_EXCEEDS_FILE_DURATION] =
+            "\"%s\" mp4 start time exceeds file duration",
+        [NGX_HTTP_MP4_MSG_COMPRESSED_MOOV_ATOM_NOT_SUPPORTED] =
+            "\"%s\" mp4 compressed moov atom (cmov) is not supported",
+        [NGX_HTTP_MP4_MSG_TKHD_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 tkhd atom too small",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_TKHD] =
+            "duplicate mp4 tkhd atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_MDIA] =
+            "duplicate mp4 mdia atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_MDHD_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 mdhd atom too small",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_MDHD] =
+            "duplicate mp4 mdhd atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_HDLR] =
+            "duplicate mp4 hdlr atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_MINF] =
+            "duplicate mp4 minf atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_VMHD_SMHD] =
+            "duplicate mp4 vmhd/smhd atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_DINF] =
+            "duplicate mp4 dinf atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_STBL] =
+            "duplicate mp4 stbl atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_STSD_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 stsd atom too small",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_STSD] =
+            "duplicate mp4 stsd atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_STTS_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 stts atom too small",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_STTS] =
+            "duplicate mp4 stts atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_NO_STTS] =
+            "no mp4 stts atoms were found in \"%s\"",
+        [NGX_HTTP_MP4_MSG_START_TIME_OUT_STTS_SAMPLES] =
+            "start time is out mp4 stts samples in \"%s\"",
+        [NGX_HTTP_MP4_MSG_ZERO_SYNC_SAMPLE] =
+            "zero sync sample in \"%s\"",
+        [NGX_HTTP_MP4_MSG_STSS_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 stss atom too small",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_STSS] =
+            "duplicate mp4 stss atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_CTTS_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 ctts atom too small",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_CTTS] =
+            "duplicate mp4 ctts atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_STSC_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 stsc atom too small",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_STSC] =
+            "duplicate mp4 stsc atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_NO_STSC] =
+            "no mp4 stsc atoms were found in \"%s\"",
+        [NGX_HTTP_MP4_MSG_ZERO_NUMBER_OF_ENTRIES_STSC] =
+            "zero number of entries in stsc atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_UNORDERED_STSC_CHUNKS] =
+            "unordered mp4 stsc chunks in \"%s\"",
+        [NGX_HTTP_MP4_MSG_ZERO_NUMBER_OF_SAMPLES] =
+            "zero number of samples in \"%s\"",
+        [NGX_HTTP_MP4_MSG_ZERO_CHUNK] =
+            "zero chunk in \"%s\"",
+        [NGX_HTTP_MP4_MSG_STSZ_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 stsz atom too small",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_STSZ] =
+            "duplicate mp4 stsz atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_START_TIME_OUT_STSZ_SAMPLES] =
+            "start time is out mp4 stsz samples in \"%s\"",
+        [NGX_HTTP_MP4_MSG_TOO_LARGE_START_SAMPLES_SIZE] =
+            "too large mp4 start samples size in \"%s\"",
+        [NGX_HTTP_MP4_MSG_END_TIME_OUT_STSZ_SAMPLES] =
+            "end time is out mp4 stsz samples in \"%s\"",
+        [NGX_HTTP_MP4_MSG_TOO_LARGE_END_SAMPLES_SIZE] =
+            "too large mp4 end samples size in \"%s\"",
+        [NGX_HTTP_MP4_MSG_STCO_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 stco atom too small",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_STCO_CO64] =
+            "duplicate mp4 stco/co64 atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_NO_STCO] =
+            "no mp4 stco atoms were found in \"%s\"",
+        [NGX_HTTP_MP4_MSG_START_TIME_OUT_STCO_CHUNKS] =
+            "start time is out mp4 stco chunks in \"%s\"",
+        [NGX_HTTP_MP4_MSG_TOO_LARGE_CHUNK_OFFSET] =
+            "too large chunk offset in \"%s\"",
+        [NGX_HTTP_MP4_MSG_END_TIME_OUT_STCO_CHUNKS] =
+            "end time is out mp4 stco chunks in \"%s\"",
+        [NGX_HTTP_MP4_MSG_CO64_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 co64 atom too small",
+        [NGX_HTTP_MP4_MSG_NO_CO64] =
+            "no mp4 co64 atoms were found in \"%s\"",
+        [NGX_HTTP_MP4_MSG_START_TIME_OUT_CO64_CHUNKS] =
+            "start time is out mp4 co64 chunks in \"%s\"",
+        [NGX_HTTP_MP4_MSG_END_TIME_OUT_CO64_CHUNKS] =
+            "end time is out mp4 co64 chunks in \"%s\"",
+    };
+
+    /* msg is an enum, but C lets any int through */
+    if ((ngx_uint_t) msg >= NGX_HTTP_MP4_NMSG || fmt[msg] == NULL) {
+        return;
+    }
+
+    ngx_log_error(NGX_LOG_ERR, mp4->file->log, 0, fmt[msg],
+                  mp4->file->name.data);
 }
 
 
-/* fmt has %s then %uL: the file name and a size */
 __unsafe static void
-ngx_http_mp4_log_name_size(ngx_http_mp4_file_t *mp4, const char *fmt,
-    uint64_t size)
+ngx_http_mp4_log_name_size(ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_size_msg_e msg, uint64_t size)
 {
-    ngx_log_error(NGX_LOG_ERR, mp4->file->log, 0, fmt, mp4->file->name.data,
-                  size);
+    static const char *const  fmt[NGX_HTTP_MP4_NSIZE_MSG] = {
+        [NGX_HTTP_MP4_MSG_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 atom is too small:%uL",
+        [NGX_HTTP_MP4_MSG_ATOM_TOO_LARGE] =
+            "\"%s\" mp4 atom too large:%uL",
+        [NGX_HTTP_MP4_MSG_FTYP_ATOM_TOO_LARGE] =
+            "\"%s\" mp4 ftyp atom is too large:%uL",
+        [NGX_HTTP_MP4_MSG_MOOV_ATOM_TOO_LARGE] =
+            ("\"%s\" mp4 moov atom is too large:%uL, "
+             "you may want to increase mp4_max_buffer_size"),
+    };
+
+    if ((ngx_uint_t) msg >= NGX_HTTP_MP4_NSIZE_MSG || fmt[msg] == NULL) {
+        return;
+    }
+
+    ngx_log_error(NGX_LOG_ERR, mp4->file->log, 0, fmt[msg],
+                  mp4->file->name.data, size);
 }
 
 
@@ -918,12 +1125,12 @@ ngx_http_mp4_process(ngx_http_mp4_file_t *mp4)
     }
 
     if (mp4->trak.nelts == 0) {
-        ngx_http_mp4_log_name(mp4, "no mp4 trak atoms were found in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_NO_TRAK);
         return NGX_ERROR;
     }
 
     if (mp4->mdat_atom.buf == NULL) {
-        ngx_http_mp4_log_name(mp4, "no mp4 mdat atom was found in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_NO_MDAT);
         return NGX_ERROR;
     }
 
@@ -1005,8 +1212,7 @@ ngx_http_mp4_process(ngx_http_mp4_file_t *mp4)
     }
 
     if (end_offset <= start_offset) {
-        ngx_http_mp4_log_name(mp4,
-                              "no data between start time and end time in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_NO_DATA_IN_RANGE);
         return NGX_ERROR;
     }
 
@@ -1019,7 +1225,7 @@ ngx_http_mp4_process(ngx_http_mp4_file_t *mp4)
     ngx_http_mp4_append(last, &mp4->mdat_atom);
 
     if (start_offset >= mp4->mdat_data_buf.file_last) {
-        ngx_http_mp4_log_name(mp4, "start time is out mp4 mdat atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_START_TIME_OUT_MDAT);
         return NGX_ERROR;
     }
 
@@ -1117,14 +1323,12 @@ ngx_http_mp4_read_atom(ngx_http_mp4_file_t *mp4,
 
                 if (atom_size < sizeof(ngx_mp4_atom_header64_t)) {
                     ngx_http_mp4_log_name_size(mp4,
-                                               "\"%s\" mp4 atom is too small:%uL",
-                                               atom_size);
+                        NGX_HTTP_MP4_MSG_ATOM_TOO_SMALL, atom_size);
                     return NGX_ERROR;
                 }
 
             } else {
-                ngx_http_mp4_log_name_size(mp4,
-                                           "\"%s\" mp4 atom is too small:%uL",
+                ngx_http_mp4_log_name_size(mp4, NGX_HTTP_MP4_MSG_ATOM_TOO_SMALL,
                                            atom_size);
                 return NGX_ERROR;
             }
@@ -1144,7 +1348,7 @@ ngx_http_mp4_read_atom(ngx_http_mp4_file_t *mp4,
         if (atom_size > (uint64_t) (NGX_MAX_OFF_T_VALUE - mp4->offset)
             || mp4->offset + (off_t) atom_size > end)
         {
-            ngx_http_mp4_log_name_size(mp4, "\"%s\" mp4 atom too large:%uL",
+            ngx_http_mp4_log_name_size(mp4, NGX_HTTP_MP4_MSG_ATOM_TOO_LARGE,
                                        atom_size);
             return NGX_ERROR;
         }
@@ -1196,7 +1400,7 @@ ngx_http_mp4_read(ngx_http_mp4_file_t *mp4, size_t size)
     }
 
     if (mp4->buffer_size < size) {
-        ngx_http_mp4_log_name(mp4, "\"%s\" mp4 file truncated");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_FILE_TRUNCATED);
         return NGX_ERROR;
     }
 
@@ -1240,13 +1444,13 @@ ngx_http_mp4_read_ftyp_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     if (atom_data_size > 1024
         || ngx_mp4_atom_data(mp4) + (size_t) atom_data_size > mp4->buffer_end)
     {
-        ngx_http_mp4_log_name_size(mp4, "\"%s\" mp4 ftyp atom is too large:%uL",
+        ngx_http_mp4_log_name_size(mp4, NGX_HTTP_MP4_MSG_FTYP_ATOM_TOO_LARGE,
                                    atom_data_size);
         return NGX_ERROR;
     }
 
     if (mp4->ftyp_atom.buf) {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 ftyp atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_FTYP);
         return NGX_ERROR;
     }
 
@@ -1309,7 +1513,7 @@ ngx_http_mp4_read_moov_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     }
 
     if (mp4->moov_atom.buf) {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 moov atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_MOOV);
         return NGX_ERROR;
     }
 
@@ -1319,9 +1523,7 @@ ngx_http_mp4_read_moov_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
         if (atom_data_size > conf->max_buffer_size) {
             ngx_http_mp4_log_name_size(mp4,
-                                       "\"%s\" mp4 moov atom is too large:%uL, "
-                                       "you may want to increase mp4_max_buffer_size",
-                                       atom_data_size);
+                NGX_HTTP_MP4_MSG_MOOV_ATOM_TOO_LARGE, atom_data_size);
             return NGX_ERROR;
         }
 
@@ -1378,7 +1580,7 @@ ngx_http_mp4_read_mdat_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 mdat atom");
 
     if (mp4->mdat_atom.buf) {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 mdat atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_MDAT);
         return NGX_ERROR;
     }
 
@@ -1509,7 +1711,7 @@ ngx_http_mp4_read_mvhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 mvhd atom");
 
     if (mp4->mvhd_atom.buf) {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 mvhd atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_MVHD);
         return NGX_ERROR;
     }
 
@@ -1519,7 +1721,7 @@ ngx_http_mp4_read_mvhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_mp4_set_atom_name(atom_header, 'm', 'v', 'h', 'd');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_mvhd_atom_t) > atom_data_size) {
-        ngx_http_mp4_log_name(mp4, "\"%s\" mp4 mvhd atom too small");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_MVHD_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -1532,7 +1734,7 @@ ngx_http_mp4_read_mvhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
         /* version 1: 64-bit duration */
 
         if (ngx_mp4_atom_data_size(ngx_mp4_mvhd64_atom_t) > atom_data_size) {
-            ngx_http_mp4_log_name(mp4, "\"%s\" mp4 mvhd atom too small");
+            ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_MVHD_ATOM_TOO_SMALL);
             return NGX_ERROR;
         }
 
@@ -1550,7 +1752,7 @@ ngx_http_mp4_read_mvhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
     if (duration < start_time) {
         ngx_http_mp4_log_name(mp4,
-                              "\"%s\" mp4 start time exceeds file duration");
+            NGX_HTTP_MP4_MSG_START_TIME_EXCEEDS_FILE_DURATION);
         return NGX_ERROR;
     }
 
@@ -1659,7 +1861,7 @@ static ngx_int_t
 ngx_http_mp4_read_cmov_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 {
     ngx_http_mp4_log_name(mp4,
-                          "\"%s\" mp4 compressed moov atom (cmov) is not supported");
+                          NGX_HTTP_MP4_MSG_COMPRESSED_MOOV_ATOM_NOT_SUPPORTED);
 
     return NGX_ERROR;
 }
@@ -1725,7 +1927,7 @@ ngx_http_mp4_read_tkhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_mp4_set_atom_name(tkhd_atom, 't', 'k', 'h', 'd');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_tkhd_atom_t) > atom_data_size) {
-        ngx_http_mp4_log_name(mp4, "\"%s\" mp4 tkhd atom too small");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_TKHD_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -1737,7 +1939,7 @@ ngx_http_mp4_read_tkhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
         /* version 1: 64-bit duration */
 
         if (ngx_mp4_atom_data_size(ngx_mp4_tkhd64_atom_t) > atom_data_size) {
-            ngx_http_mp4_log_name(mp4, "\"%s\" mp4 tkhd atom too small");
+            ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_TKHD_ATOM_TOO_SMALL);
             return NGX_ERROR;
         }
 
@@ -1775,7 +1977,7 @@ ngx_http_mp4_read_tkhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_TKHD_ATOM].buf) {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 tkhd atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_TKHD);
         return NGX_ERROR;
     }
 
@@ -1819,7 +2021,7 @@ ngx_http_mp4_read_mdia_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_MDIA_ATOM].buf) {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 mdia atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_MDIA);
         return NGX_ERROR;
     }
 
@@ -1893,7 +2095,7 @@ ngx_http_mp4_read_mdhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_mp4_set_atom_name(mdhd_atom, 'm', 'd', 'h', 'd');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_mdhd_atom_t) > atom_data_size) {
-        ngx_http_mp4_log_name(mp4, "\"%s\" mp4 mdhd atom too small");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_MDHD_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -1906,7 +2108,7 @@ ngx_http_mp4_read_mdhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
         /* version 1: 64-bit duration and 32-bit timescale */
 
         if (ngx_mp4_atom_data_size(ngx_mp4_mdhd64_atom_t) > atom_data_size) {
-            ngx_http_mp4_log_name(mp4, "\"%s\" mp4 mdhd atom too small");
+            ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_MDHD_ATOM_TOO_SMALL);
             return NGX_ERROR;
         }
 
@@ -1945,7 +2147,7 @@ ngx_http_mp4_read_mdhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_MDHD_ATOM].buf) {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 mdhd atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_MDHD);
         return NGX_ERROR;
     }
 
@@ -2013,7 +2215,7 @@ ngx_http_mp4_read_hdlr_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_HDLR_ATOM].buf) {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 hdlr atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_HDLR);
         return NGX_ERROR;
     }
 
@@ -2046,7 +2248,7 @@ ngx_http_mp4_read_minf_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_MINF_ATOM].buf) {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 minf atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_MINF);
         return NGX_ERROR;
     }
 
@@ -2096,7 +2298,7 @@ ngx_http_mp4_read_vmhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     if (trak->out[NGX_HTTP_MP4_VMHD_ATOM].buf
         || trak->out[NGX_HTTP_MP4_SMHD_ATOM].buf)
     {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 vmhd/smhd atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_VMHD_SMHD);
         return NGX_ERROR;
     }
 
@@ -2134,7 +2336,7 @@ ngx_http_mp4_read_smhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     if (trak->out[NGX_HTTP_MP4_VMHD_ATOM].buf
         || trak->out[NGX_HTTP_MP4_SMHD_ATOM].buf)
     {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 vmhd/smhd atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_VMHD_SMHD);
         return NGX_ERROR;
     }
 
@@ -2170,7 +2372,7 @@ ngx_http_mp4_read_dinf_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_DINF_ATOM].buf) {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 dinf atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_DINF);
         return NGX_ERROR;
     }
 
@@ -2203,7 +2405,7 @@ ngx_http_mp4_read_stbl_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_STBL_ATOM].buf) {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 stbl atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_STBL);
         return NGX_ERROR;
     }
 
@@ -2316,7 +2518,7 @@ ngx_http_mp4_read_stsd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_mp4_set_atom_name(stsd_atom, 's', 't', 's', 'd');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_stsd_atom_t) > atom_data_size) {
-        ngx_http_mp4_log_name(mp4, "\"%s\" mp4 stsd atom too small");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STSD_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -2328,7 +2530,7 @@ ngx_http_mp4_read_stsd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_STSD_ATOM].buf) {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 stsd atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_STSD);
         return NGX_ERROR;
     }
 
@@ -2378,7 +2580,7 @@ ngx_http_mp4_read_stts_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_mp4_set_atom_name(stts_atom, 's', 't', 't', 's');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_stts_atom_t) > atom_data_size) {
-        ngx_http_mp4_log_name(mp4, "\"%s\" mp4 stts atom too small");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STTS_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -2390,7 +2592,7 @@ ngx_http_mp4_read_stts_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     if (ngx_mp4_atom_data_size(ngx_mp4_stts_atom_t)
         + (uint64_t) entries * sizeof(ngx_mp4_stts_entry_t) > atom_data_size)
     {
-        ngx_http_mp4_log_name(mp4, "\"%s\" mp4 stts atom too small");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STTS_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -2400,7 +2602,7 @@ ngx_http_mp4_read_stts_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_STTS_ATOM].buf) {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 stts atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_STTS);
         return NGX_ERROR;
     }
 
@@ -2444,7 +2646,7 @@ ngx_http_mp4_update_stts_atom(ngx_http_mp4_file_t *mp4,
     data = trak->out[NGX_HTTP_MP4_STTS_DATA].buf;
 
     if (data == NULL) {
-        ngx_http_mp4_log_name(mp4, "no mp4 stts atoms were found in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_NO_STTS);
         return NGX_ERROR;
     }
 
@@ -2536,7 +2738,7 @@ ngx_http_mp4_crop_stts_data(ngx_http_mp4_file_t *mp4,
 
     if (start) {
         ngx_http_mp4_log_name(mp4,
-                              "start time is out mp4 stts samples in \"%s\"");
+                              NGX_HTTP_MP4_MSG_START_TIME_OUT_STTS_SAMPLES);
 
         return NGX_ERROR;
 
@@ -2633,7 +2835,7 @@ ngx_http_mp4_seek_key_frame(ngx_http_mp4_file_t *mp4, ngx_http_mp4_trak_t *trak,
         sample = ngx_mp4_get_32value(entry);
 
         if (sample == 0) {
-            ngx_http_mp4_log_name(mp4, "zero sync sample in \"%s\"");
+            ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_ZERO_SYNC_SAMPLE);
             return NGX_ERROR;
         }
 
@@ -2679,7 +2881,7 @@ ngx_http_mp4_read_stss_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_mp4_set_atom_name(stss_atom, 's', 't', 's', 's');
 
     if (ngx_mp4_atom_data_size(ngx_http_mp4_stss_atom_t) > atom_data_size) {
-        ngx_http_mp4_log_name(mp4, "\"%s\" mp4 stss atom too small");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STSS_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -2691,7 +2893,7 @@ ngx_http_mp4_read_stss_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_STSS_ATOM].buf) {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 stss atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_STSS);
         return NGX_ERROR;
     }
 
@@ -2707,7 +2909,7 @@ ngx_http_mp4_read_stss_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     if (ngx_mp4_atom_data_size(ngx_http_mp4_stss_atom_t)
         + (uint64_t) entries * sizeof(uint32_t) > atom_data_size)
     {
-        ngx_http_mp4_log_name(mp4, "\"%s\" mp4 stss atom too small");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STSS_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -2893,7 +3095,7 @@ ngx_http_mp4_read_ctts_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_mp4_set_atom_name(ctts_atom, 'c', 't', 't', 's');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_ctts_atom_t) > atom_data_size) {
-        ngx_http_mp4_log_name(mp4, "\"%s\" mp4 ctts atom too small");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_CTTS_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -2905,7 +3107,7 @@ ngx_http_mp4_read_ctts_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_CTTS_ATOM].buf) {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 ctts atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_CTTS);
         return NGX_ERROR;
     }
 
@@ -2921,7 +3123,7 @@ ngx_http_mp4_read_ctts_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     if (ngx_mp4_atom_data_size(ngx_mp4_ctts_atom_t)
         + (uint64_t) entries * sizeof(ngx_mp4_ctts_entry_t) > atom_data_size)
     {
-        ngx_http_mp4_log_name(mp4, "\"%s\" mp4 ctts atom too small");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_CTTS_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -3100,7 +3302,7 @@ ngx_http_mp4_read_stsc_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_mp4_set_atom_name(stsc_atom, 's', 't', 's', 'c');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_stsc_atom_t) > atom_data_size) {
-        ngx_http_mp4_log_name(mp4, "\"%s\" mp4 stsc atom too small");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STSC_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -3112,7 +3314,7 @@ ngx_http_mp4_read_stsc_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     if (ngx_mp4_atom_data_size(ngx_mp4_stsc_atom_t)
         + (uint64_t) entries * sizeof(ngx_mp4_stsc_entry_t) > atom_data_size)
     {
-        ngx_http_mp4_log_name(mp4, "\"%s\" mp4 stsc atom too small");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STSC_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -3122,7 +3324,7 @@ ngx_http_mp4_read_stsc_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_STSC_ATOM].buf) {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 stsc atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_STSC);
         return NGX_ERROR;
     }
 
@@ -3169,13 +3371,13 @@ ngx_http_mp4_update_stsc_atom(ngx_http_mp4_file_t *mp4,
     data = trak->out[NGX_HTTP_MP4_STSC_DATA].buf;
 
     if (data == NULL) {
-        ngx_http_mp4_log_name(mp4, "no mp4 stsc atoms were found in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_NO_STSC);
         return NGX_ERROR;
     }
 
     if (trak->sample_to_chunk_entries == 0) {
         ngx_http_mp4_log_name(mp4,
-                              "zero number of entries in stsc atom in \"%s\"");
+                              NGX_HTTP_MP4_MSG_ZERO_NUMBER_OF_ENTRIES_STSC);
         return NGX_ERROR;
     }
 
@@ -3286,7 +3488,7 @@ ngx_http_mp4_crop_stsc_data(ngx_http_mp4_file_t *mp4,
         next_chunk = ngx_mp4_get_32value(entry->chunk);
 
         if (next_chunk < chunk) {
-            ngx_http_mp4_log_name(mp4, "unordered mp4 stsc chunks in \"%s\"");
+            ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_UNORDERED_STSC_CHUNKS);
             return NGX_ERROR;
         }
 
@@ -3317,7 +3519,7 @@ ngx_http_mp4_crop_stsc_data(ngx_http_mp4_file_t *mp4,
     next_chunk = trak->chunks + 1;
 
     if (next_chunk < chunk) {
-        ngx_http_mp4_log_name(mp4, "unordered mp4 stsc chunks in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_UNORDERED_STSC_CHUNKS);
         return NGX_ERROR;
     }
 
@@ -3338,12 +3540,12 @@ found:
     entry--;
 
     if (samples == 0) {
-        ngx_http_mp4_log_name(mp4, "zero number of samples in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_ZERO_NUMBER_OF_SAMPLES);
         return NGX_ERROR;
     }
 
     if (chunk == 0) {
-        ngx_http_mp4_log_name(mp4, "zero chunk in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_ZERO_CHUNK);
         return NGX_ERROR;
     }
 
@@ -3469,7 +3671,7 @@ ngx_http_mp4_read_stsz_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_mp4_set_atom_name(stsz_atom, 's', 't', 's', 'z');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_stsz_atom_t) > atom_data_size) {
-        ngx_http_mp4_log_name(mp4, "\"%s\" mp4 stsz atom too small");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STSZ_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -3482,7 +3684,7 @@ ngx_http_mp4_read_stsz_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_STSZ_ATOM].buf) {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 stsz atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_STSZ);
         return NGX_ERROR;
     }
 
@@ -3501,7 +3703,7 @@ ngx_http_mp4_read_stsz_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
         if (ngx_mp4_atom_data_size(ngx_mp4_stsz_atom_t)
             + (uint64_t) entries * sizeof(uint32_t) > atom_data_size)
         {
-            ngx_http_mp4_log_name(mp4, "\"%s\" mp4 stsz atom too small");
+            ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STSZ_ATOM_TOO_SMALL);
             return NGX_ERROR;
         }
 
@@ -3555,7 +3757,7 @@ ngx_http_mp4_update_stsz_atom(ngx_http_mp4_file_t *mp4,
 
         if (trak->start_sample >= entries) {
             ngx_http_mp4_log_name(mp4,
-                                  "start time is out mp4 stsz samples in \"%s\"");
+                                  NGX_HTTP_MP4_MSG_START_TIME_OUT_STSZ_SAMPLES);
             return NGX_ERROR;
         }
 
@@ -3575,14 +3777,14 @@ ngx_http_mp4_update_stsz_atom(ngx_http_mp4_file_t *mp4,
 
         if (trak->start_chunk_samples_size > (uint64_t) mp4->end) {
             ngx_http_mp4_log_name(mp4,
-                                  "too large mp4 start samples size in \"%s\"");
+                NGX_HTTP_MP4_MSG_TOO_LARGE_START_SAMPLES_SIZE);
             return NGX_ERROR;
         }
 
         if (mp4->length) {
             if (trak->end_sample - trak->start_sample > entries) {
                 ngx_http_mp4_log_name(mp4,
-                                      "end time is out mp4 stsz samples in \"%s\"");
+                    NGX_HTTP_MP4_MSG_END_TIME_OUT_STSZ_SAMPLES);
                 return NGX_ERROR;
             }
 
@@ -3602,7 +3804,7 @@ ngx_http_mp4_update_stsz_atom(ngx_http_mp4_file_t *mp4,
 
             if (trak->end_chunk_samples_size > (uint64_t) mp4->end) {
                 ngx_http_mp4_log_name(mp4,
-                                      "too large mp4 end samples size in \"%s\"");
+                    NGX_HTTP_MP4_MSG_TOO_LARGE_END_SAMPLES_SIZE);
                 return NGX_ERROR;
             }
         }
@@ -3652,7 +3854,7 @@ ngx_http_mp4_read_stco_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_mp4_set_atom_name(stco_atom, 's', 't', 'c', 'o');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_stco_atom_t) > atom_data_size) {
-        ngx_http_mp4_log_name(mp4, "\"%s\" mp4 stco atom too small");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STCO_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -3663,7 +3865,7 @@ ngx_http_mp4_read_stco_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     if (ngx_mp4_atom_data_size(ngx_mp4_stco_atom_t)
         + (uint64_t) entries * sizeof(uint32_t) > atom_data_size)
     {
-        ngx_http_mp4_log_name(mp4, "\"%s\" mp4 stco atom too small");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STCO_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -3675,7 +3877,7 @@ ngx_http_mp4_read_stco_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     if (trak->out[NGX_HTTP_MP4_STCO_ATOM].buf
         || trak->out[NGX_HTTP_MP4_CO64_ATOM].buf)
     {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 stco/co64 atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_STCO_CO64);
         return NGX_ERROR;
     }
 
@@ -3723,13 +3925,12 @@ ngx_http_mp4_update_stco_atom(ngx_http_mp4_file_t *mp4,
     data = trak->out[NGX_HTTP_MP4_STCO_DATA].buf;
 
     if (data == NULL) {
-        ngx_http_mp4_log_name(mp4, "no mp4 stco atoms were found in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_NO_STCO);
         return NGX_ERROR;
     }
 
     if (trak->start_chunk >= trak->chunks) {
-        ngx_http_mp4_log_name(mp4,
-                              "start time is out mp4 stco chunks in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_START_TIME_OUT_STCO_CHUNKS);
         return NGX_ERROR;
     }
 
@@ -3742,7 +3943,7 @@ ngx_http_mp4_update_stco_atom(ngx_http_mp4_file_t *mp4,
     if (chunk_offset > (uint64_t) mp4->end - samples_size
         || chunk_offset + samples_size > NGX_MAX_UINT32_VALUE)
     {
-        ngx_http_mp4_log_name(mp4, "too large chunk offset in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_TOO_LARGE_CHUNK_OFFSET);
         return NGX_ERROR;
     }
 
@@ -3756,7 +3957,7 @@ ngx_http_mp4_update_stco_atom(ngx_http_mp4_file_t *mp4,
 
         if (trak->end_chunk > trak->chunks) {
             ngx_http_mp4_log_name(mp4,
-                                  "end time is out mp4 stco chunks in \"%s\"");
+                                  NGX_HTTP_MP4_MSG_END_TIME_OUT_STCO_CHUNKS);
             return NGX_ERROR;
         }
 
@@ -3772,7 +3973,8 @@ ngx_http_mp4_update_stco_atom(ngx_http_mp4_file_t *mp4,
             if (chunk_offset > (uint64_t) mp4->end - samples_size
                 || chunk_offset + samples_size > NGX_MAX_UINT32_VALUE)
             {
-                ngx_http_mp4_log_name(mp4, "too large chunk offset in \"%s\"");
+                ngx_http_mp4_log_name(mp4,
+                                      NGX_HTTP_MP4_MSG_TOO_LARGE_CHUNK_OFFSET);
                 return NGX_ERROR;
             }
 
@@ -3869,7 +4071,7 @@ ngx_http_mp4_read_co64_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_mp4_set_atom_name(co64_atom, 'c', 'o', '6', '4');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_co64_atom_t) > atom_data_size) {
-        ngx_http_mp4_log_name(mp4, "\"%s\" mp4 co64 atom too small");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_CO64_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -3880,7 +4082,7 @@ ngx_http_mp4_read_co64_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     if (ngx_mp4_atom_data_size(ngx_mp4_co64_atom_t)
         + (uint64_t) entries * sizeof(uint64_t) > atom_data_size)
     {
-        ngx_http_mp4_log_name(mp4, "\"%s\" mp4 co64 atom too small");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_CO64_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -3892,7 +4094,7 @@ ngx_http_mp4_read_co64_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     if (trak->out[NGX_HTTP_MP4_STCO_ATOM].buf
         || trak->out[NGX_HTTP_MP4_CO64_ATOM].buf)
     {
-        ngx_http_mp4_log_name(mp4, "duplicate mp4 stco/co64 atom in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_STCO_CO64);
         return NGX_ERROR;
     }
 
@@ -3939,13 +4141,12 @@ ngx_http_mp4_update_co64_atom(ngx_http_mp4_file_t *mp4,
     data = trak->out[NGX_HTTP_MP4_CO64_DATA].buf;
 
     if (data == NULL) {
-        ngx_http_mp4_log_name(mp4, "no mp4 co64 atoms were found in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_NO_CO64);
         return NGX_ERROR;
     }
 
     if (trak->start_chunk >= trak->chunks) {
-        ngx_http_mp4_log_name(mp4,
-                              "start time is out mp4 co64 chunks in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_START_TIME_OUT_CO64_CHUNKS);
         return NGX_ERROR;
     }
 
@@ -3956,7 +4157,7 @@ ngx_http_mp4_update_co64_atom(ngx_http_mp4_file_t *mp4,
     samples_size = trak->start_chunk_samples_size;
 
     if (chunk_offset > (uint64_t) mp4->end - samples_size) {
-        ngx_http_mp4_log_name(mp4, "too large chunk offset in \"%s\"");
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_TOO_LARGE_CHUNK_OFFSET);
         return NGX_ERROR;
     }
 
@@ -3970,7 +4171,7 @@ ngx_http_mp4_update_co64_atom(ngx_http_mp4_file_t *mp4,
 
         if (trak->end_chunk > trak->chunks) {
             ngx_http_mp4_log_name(mp4,
-                                  "end time is out mp4 co64 chunks in \"%s\"");
+                                  NGX_HTTP_MP4_MSG_END_TIME_OUT_CO64_CHUNKS);
             return NGX_ERROR;
         }
 
@@ -3984,7 +4185,8 @@ ngx_http_mp4_update_co64_atom(ngx_http_mp4_file_t *mp4,
             samples_size = trak->end_chunk_samples_size;
 
             if (chunk_offset > (uint64_t) mp4->end - samples_size) {
-                ngx_http_mp4_log_name(mp4, "too large chunk offset in \"%s\"");
+                ngx_http_mp4_log_name(mp4,
+                                      NGX_HTTP_MP4_MSG_TOO_LARGE_CHUNK_OFFSET);
                 return NGX_ERROR;
             }
 
