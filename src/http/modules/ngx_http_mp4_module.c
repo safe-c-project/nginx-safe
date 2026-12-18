@@ -284,6 +284,11 @@ ngx_http_mp4_buffer_pos(const ngx_http_mp4_file_t *mp4)
 
 
 static ngx_int_t ngx_http_mp4_handler(ngx_http_request_t *r);
+static ngx_int_t ngx_http_mp4_send(ngx_http_request_t *r,
+    ngx_http_core_loc_conf_t *clcf, ngx_open_file_info_t *of,
+    const ngx_str_t *path, ngx_log_t *log, ngx_http_mp4_file_t *_Nullable mp4);
+static ngx_int_t ngx_http_mp4_send_file(ngx_http_request_t *r,
+    const ngx_open_file_info_t *of, const ngx_str_t *path, ngx_log_t *log);
 static ngx_int_t ngx_http_mp4_atofp(u_char *__counted_by(n) line, size_t n, size_t point);
 
 static ngx_int_t ngx_http_mp4_process(ngx_http_mp4_file_t *mp4);
@@ -441,6 +446,47 @@ __unsafe static ngx_open_file_cache_t *_Nullable
 ngx_http_mp4_open_file_cache(ngx_http_core_loc_conf_t *clcf)
 {
     return clcf->open_file_cache;
+}
+#ifdef __SAFE_C__
+#pragma clang diagnostic pop
+#endif
+
+
+/*
+ * The file the module reads and sends, a block of pool. __unsafe because
+ * name.data and log point at memory this block does not own (the path is in
+ * r->pool, the log is the connection's), and ngx_file_t declares them as
+ * plain pointers.
+ */
+#ifdef __SAFE_C__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-unsafe"
+#endif
+__unsafe static ngx_file_t *_Nullable _In_pool_of(pool)
+ngx_http_mp4_file_open(ngx_pool_t *pool, ngx_fd_t fd, const ngx_str_t *name,
+    ngx_log_t *log, ngx_uint_t directio)
+{
+    ngx_file_t  *file;
+
+    file = ngx_pcalloc(pool, sizeof(ngx_file_t));
+    if (file == NULL) {
+        return NULL;
+    }
+
+    file->fd = fd;
+    file->name = *name;
+    file->log = log;
+    file->directio = directio;
+
+    return file;
+}
+
+
+/* ngx_directio_on is fcntl() here, which is variadic */
+__unsafe static ngx_int_t
+ngx_http_mp4_directio_on(ngx_fd_t fd)
+{
+    return ngx_directio_on(fd);
 }
 #ifdef __SAFE_C__
 #pragma clang diagnostic pop
@@ -848,20 +894,62 @@ static const ngx_http_mp4_atom_handler_t  ngx_http_mp4_stbl_atoms[] = {
 };
 
 
+static void
+ngx_http_mp4_range(ngx_http_request_t *r, ngx_int_t *startp,
+    ngx_uint_t *lengthp)
+{
+    u_char      start_arg[] = "start";
+    u_char      end_arg[] = "end";
+    ngx_int_t   start, end;
+    ngx_uint_t  length;
+    ngx_str_t   value;
+
+    start = -1;
+    length = 0;
+
+    if (r->args.len) {
+
+        if (ngx_http_arg(r, start_arg, 5, &value) == NGX_OK) {
+
+            /*
+             * A Flash player may send start value with a lot of digits
+             * after dot so a custom function is used instead of ngx_atofp().
+             */
+
+            start = ngx_http_mp4_atofp(value.data, value.len, 3);
+        }
+
+        if (ngx_http_arg(r, end_arg, 3, &value) == NGX_OK) {
+
+            end = ngx_http_mp4_atofp(value.data, value.len, 3);
+
+            if (end > 0) {
+                if (start < 0) {
+                    start = 0;
+                }
+
+                if (end > start) {
+                    length = end - start;
+                }
+            }
+        }
+    }
+
+    *startp = start;
+    *lengthp = length;
+}
+
+
 static ngx_int_t
 ngx_http_mp4_handler(ngx_http_request_t *r)
 {
     u_char                    *last;
-    u_char                     start_arg[] = "start";
-    u_char                     end_arg[] = "end";
     size_t                     root;
-    ngx_int_t                  rc, start, end;
+    ngx_int_t                  rc, start;
     ngx_uint_t                 level, length;
-    ngx_str_t                  path, value;
+    ngx_str_t                  path;
     ngx_log_t                 *log;
-    ngx_buf_t                 *b;
     ngx_file_t                *file;
-    ngx_chain_t               *out;
     ngx_http_mp4_file_t       *mp4;
     ngx_open_file_info_t       of;
     ngx_http_core_loc_conf_t  *clcf;
@@ -956,39 +1044,12 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
     r->root_tested = !r->error_page;
     r->allow_ranges = 1;
 
-    start = -1;
-    length = 0;
     r->headers_out.content_length_n = of.size;
     mp4 = NULL;
-    b = NULL;
 
-    if (r->args.len) {
-
-        if (ngx_http_arg(r, start_arg, 5, &value) == NGX_OK) {
-
-            /*
-             * A Flash player may send start value with a lot of digits
-             * after dot so a custom function is used instead of ngx_atofp().
-             */
-
-            start = ngx_http_mp4_atofp(value.data, value.len, 3);
-        }
-
-        if (ngx_http_arg(r, end_arg, 3, &value) == NGX_OK) {
-
-            end = ngx_http_mp4_atofp(value.data, value.len, 3);
-
-            if (end > 0) {
-                if (start < 0) {
-                    start = 0;
-                }
-
-                if (end > start) {
-                    length = end - start;
-                }
-            }
-        }
-    }
+    /* Safe C: the start and end arguments are read in their own function,
+       which keeps this one small enough for the checker */
+    ngx_http_mp4_range(r, &start, &length);
 
     if (start >= 0) {
         r->single_range = 1;
@@ -1000,15 +1061,13 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
 
         /* Safe C: the file is its own block of r->pool, as a library struct
            with pointers of its own may not sit inside a pool struct */
-        file = ngx_pcalloc(r->pool, sizeof(ngx_file_t));
+        file = ngx_http_mp4_file_open(r->pool, of.fd, &path,
+                                      ngx_http_mp4_connection_log(r), 0);
         if (file == NULL) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
         mp4->file = file;
-        mp4->file->fd = of.fd;
-        mp4->file->name = path;
-        mp4->file->log = ngx_http_mp4_connection_log(r);
         mp4->end = of.size;
         mp4->start = (ngx_uint_t) start;
         mp4->length = length;
@@ -1033,20 +1092,33 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
         }
     }
 
+    /* Safe C: sending is its own function, which keeps this one small
+       enough for the checker */
+    return ngx_http_mp4_send(r, clcf, &of, &path, log, mp4);
+}
+
+
+static ngx_int_t
+ngx_http_mp4_send(ngx_http_request_t *r, ngx_http_core_loc_conf_t *clcf,
+    ngx_open_file_info_t *of, const ngx_str_t *path, ngx_log_t *log,
+    ngx_http_mp4_file_t *_Nullable mp4)
+{
+    ngx_int_t  rc;
+
     ngx_http_mp4_log_action(log, "sending mp4 to client");
 
-    if (clcf->directio <= of.size) {
+    if (clcf->directio <= of->size) {
 
         /*
          * DIRECTIO is set on transfer only
          * to allow kernel to cache "moov" atom
          */
 
-        if (ngx_directio_on(of.fd) == NGX_FILE_ERROR) {
-            ngx_http_mp4_log_directio_failed(log, ngx_errno, &path);
+        if (ngx_http_mp4_directio_on(of->fd) == NGX_FILE_ERROR) {
+            ngx_http_mp4_log_directio_failed(log, ngx_errno, path);
         }
 
-        of.is_directio = 1;
+        of->is_directio = 1;
 
         if (mp4) {
             mp4->file->directio = 1;
@@ -1054,7 +1126,7 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
     }
 
     r->headers_out.status = NGX_HTTP_OK;
-    r->headers_out.last_modified_time = of.mtime;
+    r->headers_out.last_modified_time = of->mtime;
 
     if (ngx_http_set_etag(r) != NGX_OK) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
@@ -1065,15 +1137,9 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
     }
 
     if (mp4 == NULL) {
-        b = ngx_calloc_buf(r->pool);
-        if (b == NULL) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
-        }
-
-        b->file = ngx_pcalloc(r->pool, sizeof(ngx_file_t));
-        if (b->file == NULL) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
-        }
+        /* Safe C: the whole file is sent by its own function, which keeps
+           this one small enough for the checker */
+        return ngx_http_mp4_send_file(r, of, path, log);
     }
 
     rc = ngx_http_send_header(r);
@@ -1082,29 +1148,48 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
         return rc;
     }
 
-    if (mp4) {
-        return ngx_http_output_filter(r, mp4->out);
-    }
+    return ngx_http_output_filter(r, mp4->out);
+}
 
-    /* Safe C: b and b->file were set above when mp4 is NULL */
-    if (b == NULL || b->file == NULL) {
+
+/* the file is sent whole: no start or end argument, or the mp4 was declined */
+static ngx_int_t
+ngx_http_mp4_send_file(ngx_http_request_t *r, const ngx_open_file_info_t *of,
+    const ngx_str_t *path, ngx_log_t *log)
+{
+    ngx_int_t     rc;
+    ngx_buf_t    *b;
+    ngx_chain_t  *out;
+
+    b = ngx_calloc_buf(r->pool);
+    if (b == NULL) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
+    /* Safe C: filled here, not after the header is sent; the values are
+       the same */
+    b->file = ngx_http_mp4_file_open(r->pool, of->fd, path, log,
+                                     of->is_directio);
+    if (b->file == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    rc = ngx_http_send_header(r);
+
+    if (rc == NGX_ERROR || rc > NGX_OK || r->header_only) {
+        return rc;
+    }
+
     b->file_pos = 0;
-    b->file_last = of.size;
+    b->file_last = of->size;
 
     b->in_file = b->file_last ? 1 : 0;
     b->last_buf = (r == r->main) ? 1 : 0;
     b->last_in_chain = 1;
     b->sync = (b->last_buf || b->in_file) ? 0 : 1;
 
-    b->file->fd = of.fd;
-    b->file->name = path;
-    b->file->log = log;
-    b->file->directio = of.is_directio;
-
-    /* Safe C: a chain link holds pool pointers, so it is a block of the pool, not a local */
+    /* Safe C: a chain link holds pool pointers, so it is a block of the pool,
+       not a local */
     out = ngx_pcalloc(r->pool, sizeof(ngx_chain_t));
     if (out == NULL) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
