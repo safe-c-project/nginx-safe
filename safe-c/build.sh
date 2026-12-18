@@ -8,7 +8,7 @@ V=${1:?plain|asan|safe}
 SAFECC=${SAFECC:-$HOME/git/llvm-project/.claude/worktrees/agent-ab6f427773b241060/build.noindex/bin/clang}
 # The fork clang has no default SDK; point it at the system one.
 export SDKROOT=${SDKROOT:-$(xcrun --show-sdk-path)}
-CONF="--with-http_mp4_module --without-http_rewrite_module --without-http_gzip_module
+CONF="--with-mail --with-http_mp4_module --without-http_rewrite_module --without-http_gzip_module
  --without-http_proxy_module --without-http_fastcgi_module --without-http_uwsgi_module
  --without-http_scgi_module --without-http_grpc_module --without-http_memcached_module
  --without-http_upstream_hash_module --without-http_ssi_module --without-http_userid_module
