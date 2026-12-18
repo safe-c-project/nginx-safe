@@ -429,6 +429,45 @@ ngx_http_mp4_connection_log(ngx_http_request_t *r)
 #endif
 
 
+/*
+ * the location's open file cache (null when off) lives as long as the
+ * configuration, longer than any request
+ */
+#ifdef __SAFE_C__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-unsafe"
+#endif
+__unsafe static ngx_open_file_cache_t *_Nullable
+ngx_http_mp4_open_file_cache(ngx_http_core_loc_conf_t *clcf)
+{
+    return clcf->open_file_cache;
+}
+#ifdef __SAFE_C__
+#pragma clang diagnostic pop
+#endif
+
+
+/*
+ * data is counted by len, so bounds safety needs both stored; shrinking keeps
+ * the same pointer, so no owner moves. A longer len is ignored.
+ */
+#ifdef __SAFE_C__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-unsafe"
+#endif
+__unsafe static void
+ngx_http_mp4_str_shrink(ngx_str_t *s, size_t len)
+{
+    if (len <= s->len) {
+        s->len = len;
+        s->data = s->data;
+    }
+}
+#ifdef __SAFE_C__
+#pragma clang diagnostic pop
+#endif
+
+
 /* the log keeps action as char *, but only reads it */
 __unsafe static void
 ngx_http_mp4_log_action(ngx_log_t *log, const char *action)
@@ -704,6 +743,25 @@ ngx_http_mp4_log_short_read(const ngx_http_mp4_file_t *mp4, ssize_t n)
                   n, mp4->buffer_size, mp4->file->name.data);
 }
 
+
+/* of->failed names the call that failed */
+__unsafe static void
+ngx_http_mp4_log_open_failed(ngx_log_t *log, ngx_uint_t level,
+    const ngx_open_file_info_t *of, const ngx_str_t *path)
+{
+    ngx_log_error(level, log, of->err,
+                  "%s \"%s\" failed", of->failed, path->data);
+}
+
+
+__unsafe static void
+ngx_http_mp4_log_directio_failed(ngx_log_t *log, ngx_err_t err,
+    const ngx_str_t *path)
+{
+    ngx_log_error(NGX_LOG_ALERT, log, err,
+                  ngx_directio_on_n " \"%s\" failed", path->data);
+}
+
 #ifdef __SAFE_C__
 #pragma clang diagnostic pop
 #endif
@@ -797,7 +855,6 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
     u_char                     start_arg[] = "start";
     u_char                     end_arg[] = "end";
     size_t                     root;
-    size_t                     path_len;
     ngx_int_t                  rc, start, end;
     ngx_uint_t                 level, length;
     ngx_str_t                  path, value;
@@ -830,16 +887,15 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
 
     log = ngx_http_mp4_connection_log(r);
 
-    /* Safe C: data is counted by len, so both are set; len only shrinks here */
-    path_len = last - path.data;
-    _Set(path.data, path.len, path.data, path_len);
+    ngx_http_mp4_str_shrink(&path, last - path.data);
 
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
                    "http mp4 filename: \"%V\"", &path);
 
     clcf = ngx_http_mp4_core_loc_conf(r);
 
-    ngx_memzero(&of, sizeof(ngx_open_file_info_t));
+    /* Safe C: of holds pointers, so it is zeroed by assignment, not memset */
+    of = (ngx_open_file_info_t) { 0 };
 
     of.read_ahead = clcf->read_ahead;
     of.directio = NGX_MAX_OFF_T_VALUE;
@@ -852,7 +908,8 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    if (ngx_open_cached_file(clcf->open_file_cache, &path, &of, r->pool)
+    if (ngx_open_cached_file(ngx_http_mp4_open_file_cache(clcf), &path, &of,
+                             r->pool)
         != NGX_OK)
     {
         switch (of.err) {
@@ -886,8 +943,7 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
         }
 
         if (rc != NGX_HTTP_NOT_FOUND || clcf->log_not_found) {
-            ngx_log_error(level, log, of.err,
-                          "%s \"%s\" failed", of.failed, path.data);
+            ngx_http_mp4_log_open_failed(log, level, &of, &path);
         }
 
         return rc;
@@ -987,8 +1043,7 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
          */
 
         if (ngx_directio_on(of.fd) == NGX_FILE_ERROR) {
-            ngx_log_error(NGX_LOG_ALERT, log, ngx_errno,
-                          ngx_directio_on_n " \"%s\" failed", path.data);
+            ngx_http_mp4_log_directio_failed(log, ngx_errno, &path);
         }
 
         of.is_directio = 1;

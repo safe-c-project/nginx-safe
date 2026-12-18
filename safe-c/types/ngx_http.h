@@ -339,6 +339,19 @@ struct ngx_conf_s {
 void ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
     const char *fmt, ...);
 ngx_int_t ngx_http_discard_request_body(ngx_http_request_t *r);
+/* the handler's calls, as nginx declares them: they free nothing the module
+   passes; what they keep (the output chain, the open file) is pool memory of r */
+ngx_int_t ngx_http_arg(ngx_http_request_t *r, u_char *name, size_t len,
+    ngx_str_t *value);
+ngx_int_t ngx_http_set_disable_symlinks(ngx_http_request_t *r,
+    ngx_http_core_loc_conf_t *clcf, ngx_str_t *path, ngx_open_file_info_t *of);
+ngx_int_t ngx_open_cached_file(ngx_open_file_cache_t *_Nullable cache, ngx_str_t *name,
+    ngx_open_file_info_t *of, ngx_pool_t *pool);
+ngx_int_t ngx_http_set_etag(ngx_http_request_t *r);
+ngx_int_t ngx_http_set_content_type(ngx_http_request_t *r);
+ngx_int_t ngx_http_send_header(ngx_http_request_t *r);
+ngx_int_t ngx_http_output_filter(ngx_http_request_t *r, ngx_chain_t *chain);
+
 /* name->data is set to a block of r->pool, and the result is null or points into it */
 /* reads up to size bytes into buf; keeps no pointer it is given */
 ssize_t ngx_read_file(ngx_file_t *file, u_char *__counted_by(size) buf, size_t size,
