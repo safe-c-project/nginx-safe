@@ -26,7 +26,7 @@ struct ngx_buf_s {
 
     u_char          *__ended_by(end) _In_pool start;
     u_char          *_In_pool end;
-    ngx_buf_tag_t    tag;
+    ngx_buf_tag_t    _Static tag;
     ngx_file_t      *_Nullable _In_pool file;
     ngx_buf_t       *_Nullable _In_pool shadow;
 
@@ -48,6 +48,47 @@ struct ngx_chain_s {
     ngx_buf_t    *_Nullable _In_pool buf;
     ngx_chain_t  *_Nullable _In_pool next;
 };
+
+/* from ngx_file.h, unchanged */
+struct ngx_file_s {
+    ngx_fd_t                   fd;
+    ngx_str_t                  name;
+    ngx_file_info_t            info;
+
+    off_t                      offset;
+    off_t                      sys_offset;
+
+    ngx_log_t                 *log;
+
+#if (NGX_THREADS || NGX_COMPAT)
+    ngx_int_t                (*thread_handler)(ngx_thread_task_t *task,
+                                               ngx_file_t *file);
+    void                      *thread_ctx;
+    ngx_thread_task_t         *thread_task;
+#endif
+
+#if (NGX_HAVE_FILE_AIO || NGX_COMPAT)
+    ngx_event_aio_t           *aio;
+#endif
+
+    unsigned                   valid_info:1;
+    unsigned                   directio:1;
+};
+
+/* from ngx_array.h: elts is in pool (ngx_array_init and ngx_array_push allocate it there,
+   or the caller points it into a block of that pool), and pool is the pool's handle */
+typedef struct {
+    void        *_Nullable _In_pool elts;
+    ngx_uint_t   nelts;
+    size_t       size;
+    ngx_uint_t   nalloc;
+    ngx_pool_t  *_In_pool pool;
+} ngx_array_t;
+
+/* as nginx declares them: they free nothing and keep no pointer the module passes */
+void ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
+    const char *fmt, ...);
+ngx_int_t ngx_http_discard_request_body(ngx_http_request_t *r);
 
 void *_Nullable _In_pool ngx_palloc(ngx_pool_t *pool, size_t size) __attribute__((malloc, alloc_size(2)));
 void *_Nullable _In_pool ngx_pnalloc(ngx_pool_t *pool, size_t size) __attribute__((malloc, alloc_size(2)));
