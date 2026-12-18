@@ -5,7 +5,7 @@
 cd "$(dirname "$0")/.."
 SAFECC=${SAFECC:-$HOME/git/llvm-project/.claude/worktrees/agent-ab6f427773b241060/build.noindex/bin/clang}
 export SDKROOT=${SDKROOT:-$(xcrun --show-sdk-path)}
-FILES=${SAFE_C_FILES:-src/core/ngx_safe_log.c src/mail/ngx_mail_handler.c src/mail/ngx_mail_auth_http_module.c src/mail/ngx_mail_proxy_module.c}
+FILES=${SAFE_C_FILES:-src/core/ngx_safe_log.c src/mail/ngx_mail_handler.c src/mail/ngx_mail_auth_http_module.c src/mail/ngx_mail_proxy_module.c src/http/ngx_http_request.c}
 # Log arguments carry raw pointers in an integer, so only ngx_safe_log.h/.c may build them; checked
 # code that writes one itself could turn an integer into a pointer inside the formatter.
 if grep -n "ngx_safe_arg_t\|NGX_SAFE_ARG_[A-Z]" $(printf "%s\n" $FILES | grep -v ngx_safe_log); then

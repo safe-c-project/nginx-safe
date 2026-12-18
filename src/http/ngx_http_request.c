@@ -5,13 +5,41 @@
  */
 
 
+/*
+ * Safe C port (nginx 1.31.8). Who owns what:
+ *
+ * - A connection is a slot of cycle->connections, never freed; its pool is
+ *   owned by c->pool and destroyed by ngx_http_close_connection.
+ * - c->data is the ngx_http_connection_t (a block of c->pool) between
+ *   requests and the active request during one. ngx_http_conn_hc() and
+ *   ngx_http_conn_request() read it as a borrow of c, checked by the
+ *   request's signature: any call later passed c (closing it, running posted
+ *   requests, making a request) ends that borrow, so a request read from c
+ *   cannot be used after the connection may have freed it.
+ * - A request is the first block of its own pool (subrequests are blocks of
+ *   their main request's pool). r->main, r->parent, r->header_in and every
+ *   pointer read from r are borrows of r: a call passed r (finalize, close,
+ *   terminate, post_action, ...) ends them, and they are read again after.
+ *   What frees the main request is its count reaching zero, which the checker
+ *   cannot see; the free itself is ngx_http_request_pool_free (trusted).
+ * - Functions that free a request and then still need its connection
+ *   (closing the request, keepalive) take the connection and find the
+ *   request from it, so the connection outlives what they free.
+ * - Configuration (srv/loc/main confs, addr_conf) outlives every request of a
+ *   worker and is only read here, so it is reached as _Static.
+ */
+
+
 #include <ngx_config.h>
 #include <ngx_core.h>
 #include <ngx_http.h>
+#include "ngx_safe_types.h"
+#include "ngx_safe_log.h"
 
 
 static void ngx_http_wait_request_handler(ngx_event_t *ev);
-static ngx_http_request_t *ngx_http_alloc_request(ngx_connection_t *c);
+static ngx_http_request_t *_Nullable ngx_http_alloc_request(
+    ngx_connection_t *c);
 static void ngx_http_process_request_line(ngx_event_t *rev);
 static void ngx_http_process_request_headers(ngx_event_t *rev);
 static ssize_t ngx_http_read_request_header(ngx_http_request_t *r);
@@ -33,9 +61,10 @@ static ngx_int_t ngx_http_process_user_agent(ngx_http_request_t *r,
 
 static ngx_int_t ngx_http_process_request_header(ngx_http_request_t *r);
 static ngx_int_t ngx_http_read_early_body(ngx_http_request_t *r);
-static ngx_int_t ngx_http_find_virtual_server(ngx_connection_t *c,
-    ngx_http_virtual_names_t *virtual_names, ngx_str_t *host,
-    ngx_http_request_t *r, ngx_http_core_srv_conf_t **cscfp);
+static ngx_http_core_srv_conf_t *_Static _Nullable
+    ngx_http_find_virtual_server(const ngx_connection_t *c,
+    ngx_http_virtual_names_t *_Static _Nullable virtual_names,
+    ngx_str_t *host, const ngx_http_request_t *_Nullable r, ngx_int_t *rc);
 
 static void ngx_http_request_handler(ngx_event_t *ev);
 static void ngx_http_terminate_request(ngx_http_request_t *r, ngx_int_t rc);
@@ -44,12 +73,15 @@ static void ngx_http_finalize_connection(ngx_http_request_t *r);
 static ngx_int_t ngx_http_set_write_handler(ngx_http_request_t *r);
 static void ngx_http_writer(ngx_http_request_t *r);
 static void ngx_http_request_finalizer(ngx_http_request_t *r);
+static void ngx_http_close_main_request(ngx_connection_t *c, ngx_int_t rc);
 
-static void ngx_http_set_keepalive(ngx_http_request_t *r);
+static void ngx_http_set_keepalive(ngx_connection_t *c);
 static void ngx_http_keepalive_handler(ngx_event_t *ev);
 static void ngx_http_set_lingering_close(ngx_connection_t *c);
 static void ngx_http_lingering_close_handler(ngx_event_t *ev);
 static ngx_int_t ngx_http_post_action(ngx_http_request_t *r);
+static ngx_int_t ngx_http_post_request_to(ngx_http_request_t *r,
+    ngx_http_posted_request_t *_Unchecked _Nullable pr);
 static void ngx_http_log_request(ngx_http_request_t *r);
 
 static u_char *ngx_http_log_error(ngx_log_t *log, u_char *buf, size_t len);
@@ -62,7 +94,7 @@ static void ngx_http_ssl_handshake_handler(ngx_connection_t *c);
 #endif
 
 
-static char *ngx_http_client_errors[] = {
+static const char *const  ngx_http_client_errors[] = {
 
     /* NGX_HTTP_PARSE_INVALID_METHOD */
     "client sent invalid method",
@@ -78,7 +110,9 @@ static char *ngx_http_client_errors[] = {
 };
 
 
-ngx_http_header_t  ngx_http_headers_in[] = {
+/* read by ngx_http_init_headers_in_hash (configuration time) and by the
+   upstream modules; the handlers are this file's */
+__unsafe ngx_http_header_t  ngx_http_headers_in[] = {
     { ngx_string("Host"), offsetof(ngx_http_headers_in_t, host),
                  ngx_http_process_host },
 
@@ -207,379 +241,538 @@ ngx_http_header_t  ngx_http_headers_in[] = {
 };
 
 
-void
-ngx_http_init_connection(ngx_connection_t *c)
+/* ---- connection and request handles ---- */
+
+
+NGX_LOG_DATA_OF(ngx_http_log_ctx, ngx_http_log_ctx_t)
+NGX_LIST_OF(ngx_http_header_list, ngx_table_elt_t)
+NGX_FIELD_AT_PTR_OF(ngx_http_headers_in_field, ngx_http_headers_in_t,
+                    ngx_table_elt_t)
+
+
+/*
+ * c->data as the active request. A request starts with its signature
+ * ("HTTP"), which an ngx_http_connection_t (a pointer first) does not hold,
+ * so a request read where c->data is the http connection (or the reverse)
+ * aborts instead of being used as the wrong type. The result is a borrow of
+ * c: the next call passed c ends it.
+ */
+__unsafe static ngx_http_request_t *
+ngx_http_conn_request(const ngx_connection_t *c)
 {
-    ngx_uint_t                 i;
-    ngx_event_t               *rev;
-    struct sockaddr_in        *sin;
-    ngx_http_port_t           *port;
-    ngx_http_in_addr_t        *addr;
-    ngx_http_log_ctx_t        *ctx;
-    ngx_http_connection_t     *hc;
-    ngx_http_core_srv_conf_t  *cscf;
-#if (NGX_HAVE_INET6)
-    struct sockaddr_in6       *sin6;
-    ngx_http_in6_addr_t       *addr6;
-#endif
+    ngx_http_request_t  *r;
 
-    hc = ngx_pcalloc(c->pool, sizeof(ngx_http_connection_t));
-    if (hc == NULL) {
-        ngx_http_close_connection(c);
-        return;
+    r = __unsafe_forge_single(ngx_http_request_t *, c->data);
+
+    if (r == NULL || r->signature != NGX_HTTP_MODULE) {
+        ngx_abort();
     }
-
-    c->data = hc;
-
-    /* find the server configuration for the address:port */
-
-    port = c->listening->servers;
-
-    if (port->naddrs > 1) {
-
-        /*
-         * there are several addresses on this port and one of them
-         * is an "*:port" wildcard so getsockname() in ngx_http_server_addr()
-         * is required to determine a server address
-         */
-
-        if (ngx_connection_local_sockaddr(c, NULL, 0) != NGX_OK) {
-            ngx_http_close_connection(c);
-            return;
-        }
-
-        switch (c->local_sockaddr->sa_family) {
-
-#if (NGX_HAVE_INET6)
-        case AF_INET6:
-            sin6 = (struct sockaddr_in6 *) c->local_sockaddr;
-
-            addr6 = port->addrs;
-
-            /* the last address is "*" */
-
-            for (i = 0; i < port->naddrs - 1; i++) {
-                if (ngx_memcmp(&addr6[i].addr6, &sin6->sin6_addr, 16) == 0) {
-                    break;
-                }
-            }
-
-            hc->addr_conf = &addr6[i].conf;
-
-            break;
-#endif
-
-        default: /* AF_INET */
-            sin = (struct sockaddr_in *) c->local_sockaddr;
-
-            addr = port->addrs;
-
-            /* the last address is "*" */
-
-            for (i = 0; i < port->naddrs - 1; i++) {
-                if (addr[i].addr == sin->sin_addr.s_addr) {
-                    break;
-                }
-            }
-
-            hc->addr_conf = &addr[i].conf;
-
-            break;
-        }
-
-    } else {
-
-        switch (c->local_sockaddr->sa_family) {
-
-#if (NGX_HAVE_INET6)
-        case AF_INET6:
-            addr6 = port->addrs;
-            hc->addr_conf = &addr6[0].conf;
-            break;
-#endif
-
-        default: /* AF_INET */
-            addr = port->addrs;
-            hc->addr_conf = &addr[0].conf;
-            break;
-        }
-    }
-
-    /* the default server configuration for the address:port */
-    hc->conf_ctx = hc->addr_conf->default_server->ctx;
-
-    ctx = ngx_palloc(c->pool, sizeof(ngx_http_log_ctx_t));
-    if (ctx == NULL) {
-        ngx_http_close_connection(c);
-        return;
-    }
-
-    ctx->connection = c;
-    ctx->request = NULL;
-    ctx->current_request = NULL;
-
-    c->log->connection = c->number;
-    c->log->handler = ngx_http_log_error;
-    c->log->data = ctx;
-    c->log->action = "waiting for request";
-
-    c->log_error = NGX_ERROR_INFO;
-
-    rev = c->read;
-    rev->handler = ngx_http_wait_request_handler;
-    c->write->handler = ngx_http_empty_handler;
-
-#if (NGX_HTTP_V3)
-    if (hc->addr_conf->quic) {
-        ngx_http_v3_init_stream(c);
-        return;
-    }
-#endif
-
-#if (NGX_HTTP_SSL)
-    if (hc->addr_conf->ssl) {
-        hc->ssl = 1;
-        c->log->action = "SSL handshaking";
-        rev->handler = ngx_http_ssl_handshake;
-    }
-#endif
-
-    if (hc->addr_conf->proxy_protocol) {
-        hc->proxy_protocol = 1;
-        c->log->action = "reading PROXY protocol";
-    }
-
-    if (rev->ready) {
-        /* the deferred accept() */
-
-        if (ngx_use_accept_mutex) {
-            ngx_post_event(rev, &ngx_posted_events);
-            return;
-        }
-
-        rev->handler(rev);
-        return;
-    }
-
-    cscf = ngx_http_get_module_srv_conf(hc->conf_ctx, ngx_http_core_module);
-
-    ngx_add_timer(rev, cscf->client_header_timeout);
-    ngx_reusable_connection(c, 1);
-
-    if (ngx_handle_read_event(rev, 0) != NGX_OK) {
-        ngx_http_close_connection(c);
-        return;
-    }
-}
-
-
-static void
-ngx_http_wait_request_handler(ngx_event_t *rev)
-{
-    u_char                    *p;
-    size_t                     size;
-    ssize_t                    n;
-    ngx_buf_t                 *b;
-    ngx_connection_t          *c;
-    ngx_http_connection_t     *hc;
-#if (NGX_HTTP_V2)
-    ngx_http_v2_srv_conf_t    *h2scf;
-#endif
-    ngx_http_core_srv_conf_t  *cscf;
-
-    c = rev->data;
-
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0, "http wait request handler");
-
-    if (rev->timedout) {
-        ngx_log_error(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT, "client timed out");
-        ngx_http_close_connection(c);
-        return;
-    }
-
-    if (c->close) {
-        ngx_http_close_connection(c);
-        return;
-    }
-
-    hc = c->data;
-    cscf = ngx_http_get_module_srv_conf(hc->conf_ctx, ngx_http_core_module);
-
-    size = cscf->client_header_buffer_size;
-
-    b = c->buffer;
-
-    if (b == NULL) {
-        b = ngx_create_temp_buf(c->pool, size);
-        if (b == NULL) {
-            ngx_http_close_connection(c);
-            return;
-        }
-
-        c->buffer = b;
-
-    } else if (b->start == NULL) {
-
-        b->start = ngx_palloc(c->pool, size);
-        if (b->start == NULL) {
-            ngx_http_close_connection(c);
-            return;
-        }
-
-        b->pos = b->start;
-        b->last = b->start;
-        b->end = b->last + size;
-    }
-
-    size = b->end - b->last;
-
-    n = c->recv(c, b->last, size);
-
-    if (n == NGX_AGAIN) {
-
-        if (!rev->timer_set) {
-            ngx_add_timer(rev, cscf->client_header_timeout);
-            ngx_reusable_connection(c, 1);
-        }
-
-        if (ngx_handle_read_event(rev, 0) != NGX_OK) {
-            ngx_http_close_connection(c);
-            return;
-        }
-
-        if (b->pos == b->last) {
-
-            /*
-             * We are trying to not hold c->buffer's memory for an
-             * idle connection.
-             */
-
-            if (ngx_pfree(c->pool, b->start) == NGX_OK) {
-                b->start = NULL;
-            }
-        }
-
-        return;
-    }
-
-    if (n == NGX_ERROR) {
-        ngx_http_close_connection(c);
-        return;
-    }
-
-    if (n == 0) {
-        ngx_log_error(NGX_LOG_INFO, c->log, 0,
-                      "client closed connection");
-        ngx_http_close_connection(c);
-        return;
-    }
-
-    b->last += n;
-
-    if (hc->proxy_protocol) {
-        hc->proxy_protocol = 0;
-
-        p = ngx_proxy_protocol_read(c, b->pos, b->last);
-
-        if (p == NULL) {
-            ngx_http_close_connection(c);
-            return;
-        }
-
-        b->pos = p;
-
-        if (b->pos == b->last) {
-            c->log->action = "waiting for request";
-            b->pos = b->start;
-            b->last = b->start;
-            ngx_post_event(rev, &ngx_posted_events);
-            return;
-        }
-    }
-
-#if (NGX_HTTP_V2)
-
-    h2scf = ngx_http_get_module_srv_conf(hc->conf_ctx, ngx_http_v2_module);
-
-    if (!hc->ssl && (h2scf->enable || hc->addr_conf->http2)) {
-
-        size = ngx_min(sizeof(NGX_HTTP_V2_PREFACE) - 1,
-                       (size_t) (b->last - b->pos));
-
-        if (ngx_memcmp(b->pos, NGX_HTTP_V2_PREFACE, size) == 0) {
-
-            if (size == sizeof(NGX_HTTP_V2_PREFACE) - 1) {
-                ngx_http_v2_init(rev);
-                return;
-            }
-
-            ngx_post_event(rev, &ngx_posted_events);
-            return;
-        }
-    }
-
-#endif
-
-    c->log->action = "reading client request line";
-
-    ngx_reusable_connection(c, 0);
-
-    c->data = ngx_http_create_request(c);
-    if (c->data == NULL) {
-        ngx_http_close_connection(c);
-        return;
-    }
-
-    rev->handler = ngx_http_process_request_line;
-    ngx_http_process_request_line(rev);
-}
-
-
-ngx_http_request_t *
-ngx_http_create_request(ngx_connection_t *c)
-{
-    ngx_http_request_t        *r;
-    ngx_http_log_ctx_t        *ctx;
-    ngx_http_core_loc_conf_t  *clcf;
-
-    r = ngx_http_alloc_request(c);
-    if (r == NULL) {
-        return NULL;
-    }
-
-    c->requests++;
-
-    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
-
-    ngx_set_connection_log(c, clcf->error_log);
-
-    ctx = c->log->data;
-    ctx->request = r;
-    ctx->current_request = r;
-
-#if (NGX_STAT_STUB)
-    (void) ngx_atomic_fetch_add(ngx_stat_reading, 1);
-    r->stat_reading = 1;
-    (void) ngx_atomic_fetch_add(ngx_stat_requests, 1);
-#endif
 
     return r;
 }
 
 
+/* c->data as the http connection, between requests; see above */
+__unsafe static ngx_http_connection_t *
+ngx_http_conn_hc(const ngx_connection_t *c)
+{
+    ngx_http_request_t  *r;
+
+    r = __unsafe_forge_single(ngx_http_request_t *, c->data);
+
+    if (r == NULL || r->signature == NGX_HTTP_MODULE) {
+        ngx_abort();
+    }
+
+    return __unsafe_forge_single(ngx_http_connection_t *, c->data);
+}
+
+
+/* the main request of c's active request: all requests of an HTTP/1
+   connection share one main request */
 static ngx_http_request_t *
-ngx_http_alloc_request(ngx_connection_t *c)
+ngx_http_conn_main(const ngx_connection_t *c)
+{
+    return ngx_http_conn_request(c)->main;
+}
+
+
+/*
+ * c->data = r (a request of c) or hc (c's http connection). c is const in the
+ * ownership sense: the store frees and allocates nothing, what c->data
+ * pointed to stays where it is.
+ */
+__unsafe static void
+ngx_http_conn_set_request(const ngx_connection_t *c,
+    ngx_http_request_t *_Unchecked r)
+{
+    ((ngx_connection_t *) c)->data = r;
+}
+
+
+__unsafe static void
+ngx_http_conn_set_hc(const ngx_connection_t *c,
+    ngx_http_connection_t *_Unchecked hc)
+{
+    ((ngx_connection_t *) c)->data = hc;
+}
+
+
+/* whether r is the active request of c (only compared) */
+__unsafe static ngx_uint_t
+ngx_http_conn_is(const ngx_connection_t *c, const ngx_http_request_t *r)
+{
+    return c->data == r;
+}
+
+
+/* the connection's header buffer, made by ngx_http_wait_request_handler
+   before any handler below reads it */
+static ngx_buf_t *
+ngx_http_conn_buffer(const ngx_connection_t *c)
+{
+    if (c->buffer == NULL) {
+        ngx_abort();
+    }
+
+    return c->buffer;
+}
+
+
+/* the buffer the request's header is read into: ngx_http_alloc_request sets
+   it, so only a request made elsewhere (HTTP/2, not built) has none */
+static ngx_buf_t *
+ngx_http_header_in(const ngx_http_request_t *r)
+{
+    if (r->header_in == NULL) {
+        ngx_abort();
+    }
+
+    return r->header_in;
+}
+
+
+/* r->header_in = b, a buffer of the connection's pool (c->buffer or a large
+   header buffer), which outlives r; r is const in the ownership sense */
+__unsafe static void
+ngx_http_set_header_in(const ngx_http_request_t *r, ngx_buf_t *_Unchecked b)
+{
+    ((ngx_http_request_t *) r)->header_in = b;
+}
+
+
+/* the configuration of r, which outlives every request of the worker (a
+   reload starts new workers) and is only read here */
+__unsafe static ngx_http_core_srv_conf_t *_Static
+ngx_http_srv_conf(const ngx_http_request_t *r)
+{
+    return ngx_safe_http_core_srv_conf((ngx_http_request_t *) r);
+}
+
+
+__unsafe static ngx_http_core_loc_conf_t *_Static
+ngx_http_loc_conf(const ngx_http_request_t *r)
+{
+    return ngx_safe_http_core_loc_conf((ngx_http_request_t *) r);
+}
+
+
+__unsafe static ngx_http_core_main_conf_t *_Static
+ngx_http_main_conf(const ngx_http_request_t *r)
+{
+    return ngx_safe_http_core_main_conf((ngx_http_request_t *) r);
+}
+
+
+static ngx_http_core_srv_conf_t *_Static
+ngx_http_ctx_srv_conf(ngx_http_conf_ctx_t *_Static ctx)
+{
+    return ngx_safe_http_core_srv_conf_ctx(ctx);
+}
+
+
+/* a server's conf ctx and an address's conf, the configuration's */
+__unsafe static ngx_http_conf_ctx_t *_Static
+ngx_http_srv_conf_ctx(ngx_http_core_srv_conf_t *_Static cscf)
+{
+    return cscf->ctx;
+}
+
+
+__unsafe static ngx_http_addr_conf_t *_Static
+ngx_http_addr_conf_static(const ngx_http_addr_conf_t *conf)
+{
+    return (ngx_http_addr_conf_t *) conf;
+}
+
+
+/* r->srv_conf and loc_conf from the server cscf (the configuration's) */
+__unsafe static void
+ngx_http_set_request_server(const ngx_http_request_t *r,
+    ngx_http_core_srv_conf_t *_Static cscf)
+{
+    ((ngx_http_request_t *) r)->srv_conf = cscf->ctx->srv_conf;
+    ((ngx_http_request_t *) r)->loc_conf = cscf->ctx->loc_conf;
+}
+
+
+/*
+ * ngx_set_connection_log: c->log's file, writer and level from l, the
+ * configuration's error_log. c is const in the ownership sense: the stores
+ * are pointers of the configuration.
+ */
+__unsafe static void
+ngx_http_set_connection_log(const ngx_connection_t *c,
+    ngx_http_core_loc_conf_t *_Static clcf)
+{
+    ngx_log_t         *l;
+    ngx_connection_t  *wc;
+
+    wc = (ngx_connection_t *) c;
+    l = clcf->error_log;
+
+    ngx_set_connection_log(wc, l);
+}
+
+
+/* ngx_http_set_log_request: the request the connection's log names. c is
+   const in the ownership sense: a store of a pointer the log only prints */
+__unsafe static void
+ngx_http_log_current_request(const ngx_connection_t *c,
+    ngx_http_request_t *_Unchecked r)
+{
+    ((ngx_http_log_ctx_t *) c->log->data)->current_request = r;
+}
+
+
+/* the request a new request's log lines name */
+__unsafe static void
+ngx_http_log_set_request(const ngx_connection_t *c,
+    ngx_http_request_t *_Unchecked r)
+{
+    ((ngx_http_log_ctx_t *) c->log->data)->request = r;
+    ((ngx_http_log_ctx_t *) c->log->data)->current_request = r;
+}
+
+
+/*
+ * ev->handler and r's event handlers, function pointer fields: set from a
+ * function of this program passed by name. ev and r are const in the
+ * ownership sense, as the store frees and allocates nothing.
+ */
+__unsafe static void
+ngx_http_set_event_handler(const ngx_event_t *ev, void (*h)(ngx_event_t *ev))
+{
+    ((ngx_event_t *) ev)->handler = (ngx_event_handler_pt) h;
+}
+
+
+__unsafe static void
+ngx_http_set_read_handler(const ngx_http_request_t *r,
+    void (*h)(ngx_http_request_t *r))
+{
+    ((ngx_http_request_t *) r)->read_event_handler =
+                                               (ngx_http_event_handler_pt) h;
+}
+
+
+__unsafe static void
+ngx_http_set_write_handler_to(const ngx_http_request_t *r,
+    void (*h)(ngx_http_request_t *r))
+{
+    ((ngx_http_request_t *) r)->write_event_handler =
+                                               (ngx_http_event_handler_pt) h;
+}
+
+
+/* the cached time's seconds (ngx_time()); the event loop's thread updates it */
+static time_t
+ngx_http_time_now(void)
+{
+    return ngx_safe_timeofday().sec;
+}
+
+
+/*
+ * size bytes of r's pool (the main request's, which a subrequest shares).
+ * r is const: an allocation keeps every block of the pool. __unsafe for the
+ * typed result.
+ */
+__unsafe static u_char *__sized_by_or_null(size)
+ngx_http_pnalloc(const ngx_http_request_t *r, size_t size)
+{
+    return __unsafe_forge_bidi_indexable(u_char *, ngx_pnalloc(r->pool, size), size);
+}
+
+
+static u_char *__sized_by_or_null(size)
+ngx_http_pool_pnalloc(ngx_pool_t *pool, size_t size)
+{
+    __unsafe {
+        return __unsafe_forge_bidi_indexable(u_char *, ngx_pnalloc(pool, size), size);
+    }
+}
+
+
+/* ---- the parser's positions ---- */
+
+
+/*
+ * The offset in b of p, a position the parser (ngx_http_parse_*) set into
+ * the buffer it parsed. The positions are _Unchecked addresses; this is
+ * where one is checked to lie in b->start..b->end, so bytes made from the
+ * offset are b's.
+ */
+static size_t
+ngx_http_buf_off(const ngx_buf_t *b, const u_char *_Unchecked _Nullable p)
+{
+    if (p == NULL || p < b->start || p > b->end) {
+        ngx_abort();
+    }
+
+    __unsafe {
+        return (size_t) (p - b->start);
+    }
+}
+
+
+/*
+ * The parser sets r->http_protocol.data and leaves its len 0: as a counted
+ * pointer it has no byte to point at, so its offset in b is taken from its
+ * address (checked to lie in b) rather than through a single pointer.
+ */
+static size_t
+ngx_http_protocol_off(const ngx_buf_t *b, const ngx_http_request_t *r)
+{
+    uintptr_t  p;
+
+    p = (uintptr_t) r->http_protocol.data;
+
+    if (p < (uintptr_t) b->start || p > (uintptr_t) b->end) {
+        ngx_abort();
+    }
+
+    return (size_t) (p - (uintptr_t) b->start);
+}
+
+
+/* s = the bytes of b from offset from up to offset to (b's buffer is a block
+   of the connection's pool, which outlives the request s is in) */
+static void
+ngx_http_buf_str(ngx_str_t *_Unchecked s, const ngx_buf_t *b, size_t from,
+    size_t to)
+{
+    if (to < from) {
+        ngx_abort();
+    }
+
+    ngx_safe_str_set(s, b->start + from, to - from);
+}
+
+
+/* the free bytes of b, last..end, made from start so they are b's */
+static u_char *__bidi_indexable
+ngx_http_buf_free_space(ngx_buf_t *b)
+{
+    return b->start + (b->last - b->start);
+}
+
+
+/* p moved by new - old; p, old and new are addresses only */
+#define ngx_http_moved(p, old, new)                                           \
+    __unsafe_forge_single(u_char *, (uintptr_t) (new)                         \
+                          + ((uintptr_t) (p) - (uintptr_t) (old)))
+
+
+/*
+ * The parser's positions moved with the bytes they point at, from old to new
+ * (ngx_http_alloc_large_header_buffer copies the unparsed part of a line to
+ * a larger buffer). They are addresses, moved by the same distance.
+ */
+__unsafe static void
+ngx_http_move_parser_positions(ngx_http_request_t *r, ngx_uint_t request_line,
+    u_char *_Unchecked _Nullable old, u_char *_Unchecked new)
+{
+    if (request_line) {
+        r->request_start = new;
+
+        if (r->request_end) {
+            r->request_end = ngx_http_moved(r->request_end, old, new);
+        }
+
+        if (r->method_end) {
+            r->method_end = ngx_http_moved(r->method_end, old, new);
+        }
+
+        if (r->uri_start) {
+            r->uri_start = ngx_http_moved(r->uri_start, old, new);
+        }
+
+        if (r->uri_end) {
+            r->uri_end = ngx_http_moved(r->uri_end, old, new);
+        }
+
+        if (r->schema_start) {
+            r->schema_start = ngx_http_moved(r->schema_start, old, new);
+            if (r->schema_end) {
+                r->schema_end = ngx_http_moved(r->schema_end, old, new);
+            }
+        }
+
+        if (r->host_start) {
+            r->host_start = ngx_http_moved(r->host_start, old, new);
+            if (r->host_end) {
+                r->host_end = ngx_http_moved(r->host_end, old, new);
+            }
+        }
+
+        if (r->uri_ext) {
+            r->uri_ext = ngx_http_moved(r->uri_ext, old, new);
+        }
+
+        if (r->args_start) {
+            r->args_start = ngx_http_moved(r->args_start, old, new);
+        }
+
+        if (r->http_protocol.data) {
+            ngx_safe_str_set(&r->http_protocol,
+                             __unsafe_forge_bidi_indexable(u_char *,
+                                 ngx_http_moved(r->http_protocol.data, old, new),
+                                 r->http_protocol.len),
+                             r->http_protocol.len);
+        }
+
+    } else {
+        r->header_name_start = new;
+
+        if (r->header_name_end) {
+            r->header_name_end = ngx_http_moved(r->header_name_end, old, new);
+        }
+
+        if (r->header_start) {
+            r->header_start = ngx_http_moved(r->header_start, old, new);
+        }
+
+        if (r->header_end) {
+            r->header_end = ngx_http_moved(r->header_end, old, new);
+        }
+    }
+}
+
+
+/*
+ * The offset of needle (m bytes) in the n bytes of s from offset from, or -1.
+ * nginx's ngx_strstrn and ngx_strcasestrn scan a header value up to its NUL;
+ * a value holds no NUL (the parser refuses one), so its len bytes are the
+ * same text. caseless compares s lowercased, needle being lowercase.
+ */
+static ssize_t
+ngx_http_find_bytes(const u_char *__counted_by(n) s, size_t n, size_t from,
+    const char *__counted_by(m) needle, size_t m, ngx_uint_t caseless)
+{
+    size_t  i, j;
+    u_char  ch;
+
+    if (m == 0 || from > n || n - from < m) {
+        return -1;
+    }
+
+    for (i = from; i <= n - m; i++) {
+        for (j = 0; j < m; j++) {
+            ch = s[i + j];
+
+            if (caseless) {
+                ch = ngx_tolower(ch);
+            }
+
+            if (ch != (u_char) needle[j]) {
+                break;
+            }
+        }
+
+        if (j == m) {
+            return (ssize_t) i;
+        }
+    }
+
+    return -1;
+}
+
+
+/* ---- request headers ---- */
+
+
+/* cmcf->headers_in_hash holds entries of ngx_http_headers_in
+   (ngx_http_init_headers_in_hash) */
+__unsafe static ngx_http_header_t *_Static _Nullable
+ngx_http_headers_in_find(ngx_http_core_main_conf_t *_Static cmcf,
+    ngx_uint_t key, u_char *__counted_by(len) name, size_t len)
+{
+    return ngx_hash_find(&cmcf->headers_in_hash, key, name, len);
+}
+
+
+/* the entry's handler, a function of this file (ngx_http_headers_in) */
+__unsafe static ngx_int_t
+ngx_http_header_call(ngx_http_header_t *_Static hh, ngx_http_request_t *r,
+    ngx_table_elt_t *_Unchecked h)
+{
+    return hh->handler(r, h, hh->offset);
+}
+
+
+/*
+ * Appends h to the headers of its name, at offset in r->headers_in (an
+ * offsetof of the table above, checked by ngx_http_headers_in_field); h and
+ * the headers already there are blocks of the request's pool.
+ */
+__unsafe static void
+ngx_http_headers_in_append(ngx_http_request_t *r, ngx_table_elt_t *h,
+    ngx_uint_t offset)
+{
+    ngx_table_elt_t  *last;
+
+    h->next = NULL;
+
+    last = ngx_http_headers_in_field(&r->headers_in, offset);
+
+    if (last == NULL) {
+        ngx_http_headers_in_field_set(&r->headers_in, offset, h);
+        return;
+    }
+
+    while (last->next) {
+        last = last->next;
+    }
+
+    last->next = h;
+}
+
+
+/* ---- trusted pool and chain work ---- */
+
+
+/*
+ * A new request of c, the first block of a pool of its own, with the
+ * pointers nginx's request starts with: its pool, connection, http
+ * connection, confs, header buffer, module ctx array and variables (sized by
+ * globals of the configuration), header lists, and main (itself). The pool's
+ * owner is the request itself, which no type can say: the count of the main
+ * request decides when ngx_http_free_request destroys it. The result is a
+ * borrow of c, the request's connection.
+ */
+__unsafe static ngx_http_request_t *_Nullable
+ngx_http_request_make(const ngx_connection_t *c)
 {
     ngx_pool_t                 *pool;
-    ngx_time_t                 *tp;
     ngx_http_request_t         *r;
     ngx_http_connection_t      *hc;
     ngx_http_core_srv_conf_t   *cscf;
     ngx_http_core_main_conf_t  *cmcf;
 
-    hc = c->data;
+    hc = __unsafe_forge_single(ngx_http_connection_t *, c->data);
 
-    cscf = ngx_http_get_module_srv_conf(hc->conf_ctx, ngx_http_core_module);
+    cscf = ngx_safe_http_core_srv_conf_ctx(hc->conf_ctx);
 
     pool = ngx_create_pool(cscf->request_pool_size, c->log);
     if (pool == NULL) {
@@ -596,7 +789,7 @@ ngx_http_alloc_request(ngx_connection_t *c)
 
     r->http_connection = hc;
     r->signature = NGX_HTTP_MODULE;
-    r->connection = c;
+    r->connection = (ngx_connection_t *) c;
 
     r->main_conf = hc->conf_ctx->main_conf;
     r->srv_conf = hc->conf_ctx->srv_conf;
@@ -628,12 +821,908 @@ ngx_http_alloc_request(ngx_connection_t *c)
         return NULL;
     }
 
-    cmcf = ngx_http_get_module_main_conf(r, ngx_http_core_module);
+    cmcf = ngx_safe_http_core_main_conf(r);
 
-    r->variables = ngx_pcalloc(r->pool, cmcf->variables.nelts
-                                        * sizeof(ngx_http_variable_value_t));
+    /* a server with no indexed variables gets a 0-byte block; nginx reads
+       it only below cmcf->variables.nelts */
+    r->variables = __unsafe_forge_single(ngx_http_variable_value_t *,
+                       ngx_pcalloc(r->pool, cmcf->variables.nelts
+                                   * sizeof(ngx_http_variable_value_t)));
     if (r->variables == NULL) {
         ngx_destroy_pool(r->pool);
+        return NULL;
+    }
+
+    r->main = r;
+
+    r->log_handler = ngx_http_log_error_handler;
+
+    return r;
+}
+
+
+/*
+ * Frees the request: r is the first block of its pool. r->pool = NULL is
+ * nginx's guard against a second close (ngx_http_free_request tests it).
+ */
+__unsafe static void
+ngx_http_request_pool_free(ngx_http_request_t *r)
+{
+    ngx_pool_t  *pool;
+
+    pool = r->pool;
+    r->pool = NULL;
+
+    ngx_destroy_pool(pool);
+}
+
+
+/* the request's pool, null once ngx_http_request_pool_free freed it */
+static ngx_uint_t
+ngx_http_request_freed(const ngx_http_request_t *r)
+{
+    return r->pool == NULL;
+}
+
+
+/* the main request's own posted request, kept in its ephemeral memory (the
+   parser's positions, not used once the request line is parsed) */
+__unsafe static ngx_http_posted_request_t *
+ngx_http_terminal_posted_request(ngx_http_request_t *mr)
+{
+    ngx_http_ephemeral_t  *e;
+
+    e = ngx_http_ephemeral(mr);
+
+    return &e->terminal_posted_request;
+}
+
+
+/* a posted request link in r's pool */
+__unsafe static ngx_http_posted_request_t *_Nullable
+ngx_http_posted_request_alloc(const ngx_http_request_t *r)
+{
+    return ngx_palloc(r->pool, sizeof(ngx_http_posted_request_t));
+}
+
+
+/*
+ * Links pr, for r, after last (or first) on r's main request's posted list.
+ * pr is a block of the main request's pool (ngx_http_posted_request_alloc)
+ * or memory of the main request itself (its terminal posted request), so it
+ * lives as long as the list; no pool type says that of a parameter.
+ */
+__unsafe static void
+ngx_http_posted_request_link(ngx_http_request_t *_Unchecked r,
+    ngx_http_posted_request_t *_Unchecked _Nullable last,
+    ngx_http_posted_request_t *_Unchecked pr)
+{
+    pr->request = r;
+    pr->next = NULL;
+
+    if (last) {
+        last->next = pr;
+
+    } else {
+        r->main->posted_requests = pr;
+    }
+}
+
+
+/* the first posted request of mr is taken off its list (links of mr's
+   pool); mr is const in the ownership sense: the unlink frees nothing */
+__unsafe static void
+ngx_http_posted_request_next(const ngx_http_request_t *mr,
+    ngx_http_posted_request_t *_Unchecked pr)
+{
+    ((ngx_http_request_t *) mr)->posted_requests = pr->next;
+}
+
+
+/* the output filters on a chain link of r's pool, which they do not keep */
+static ngx_int_t
+ngx_http_output_chain(ngx_http_request_t *r, ngx_chain_t *_Unchecked out)
+{
+    __unsafe {
+        return ngx_http_output_filter(r, out);
+    }
+}
+
+
+/* the parsers read r->header_in and set r's positions into it */
+__unsafe static ngx_int_t
+ngx_http_parse_request_line_in(ngx_http_request_t *r)
+{
+    return ngx_http_parse_request_line(r, r->header_in);
+}
+
+
+__unsafe static ngx_int_t
+ngx_http_parse_header_line_in(ngx_http_request_t *r,
+    ngx_uint_t allow_underscores)
+{
+    return ngx_http_parse_header_line(r, r->header_in, allow_underscores);
+}
+
+
+/* ngx_free_chain: the link goes back on the pool's free list */
+__unsafe static void
+ngx_http_free_chain_link(const ngx_http_request_t *r,
+    ngx_chain_t *_Unchecked cl)
+{
+    ngx_free_chain(r->pool, cl);
+}
+
+
+/* a cleanup's handler, a function pointer of the module that added it */
+__unsafe static void
+ngx_http_cleanup_call(const ngx_http_cleanup_t *cln)
+{
+    if (cln->handler) {
+        cln->handler(cln->data);
+    }
+}
+
+
+/* the subrequest's post handler, set by the module that made it */
+__unsafe static ngx_int_t
+ngx_http_post_subrequest_call(ngx_http_request_t *r, ngx_int_t rc)
+{
+    return r->post_subrequest->handler(r, r->post_subrequest->data, rc);
+}
+
+
+/* the log phase's handlers, an array of ngx_http_handler_pt */
+__unsafe static void
+ngx_http_log_phase_call(ngx_http_core_main_conf_t *_Static cmcf, ngx_uint_t i,
+    ngx_http_request_t *r)
+{
+    ngx_http_handler_pt  *h;
+
+    if (i >= cmcf->phases[NGX_HTTP_LOG_PHASE].handlers.nelts) {
+        ngx_abort();
+    }
+
+    h = __unsafe_forge_bidi_indexable(ngx_http_handler_pt *,
+            cmcf->phases[NGX_HTTP_LOG_PHASE].handlers.elts,
+            cmcf->phases[NGX_HTTP_LOG_PHASE].handlers.nelts
+            * sizeof(ngx_http_handler_pt));
+
+    h[i](r);
+}
+
+
+/* an http listening's servers is its port (ngx_http_add_addrs) */
+__unsafe static ngx_http_port_t *
+ngx_http_listening_port(const ngx_listening_t *ls)
+{
+    return ls->servers;
+}
+
+
+/* port->addrs is naddrs of ngx_http_in_addr_t, or on an IPv6 port of
+   ngx_http_in6_addr_t (ngx_http_add_addrs, ngx_http_add_addrs6) */
+__unsafe static ngx_http_in_addr_t *__bidi_indexable
+ngx_http_port_addrs(const ngx_http_port_t *port)
+{
+    return __unsafe_forge_bidi_indexable(ngx_http_in_addr_t *, port->addrs,
+                               port->naddrs * sizeof(ngx_http_in_addr_t));
+}
+
+
+#if (NGX_HAVE_INET6)
+
+__unsafe static ngx_http_in6_addr_t *__bidi_indexable
+ngx_http_port_addrs6(const ngx_http_port_t *port)
+{
+    return __unsafe_forge_bidi_indexable(ngx_http_in6_addr_t *, port->addrs,
+                               port->naddrs * sizeof(ngx_http_in6_addr_t));
+}
+
+
+__unsafe static ngx_uint_t
+ngx_http_in6_addr_eq(const struct in6_addr *a, const struct in6_addr *b)
+{
+    return ngx_memcmp(a, b, 16) == 0;
+}
+
+#endif
+
+
+/* the http connection and the log ctx, blocks of c's pool; they hold
+   pointers no pool type allows (configuration, chains, the connection) */
+__unsafe static ngx_http_connection_t *_Nullable
+ngx_http_connection_alloc(const ngx_connection_t *c)
+{
+    return ngx_pcalloc(c->pool, sizeof(ngx_http_connection_t));
+}
+
+
+__unsafe static ngx_http_log_ctx_t *_Nullable
+ngx_http_log_ctx_alloc(const ngx_connection_t *c)
+{
+    return ngx_palloc(c->pool, sizeof(ngx_http_log_ctx_t));
+}
+
+
+/* a temporary buffer of size bytes of c's pool, the connection's buffer */
+__unsafe static ngx_buf_t *_Nullable
+ngx_http_conn_create_buffer(const ngx_connection_t *c, size_t size)
+{
+    ngx_buf_t  *b;
+
+    b = ngx_create_temp_buf(c->pool, size);
+    if (b == NULL) {
+        return NULL;
+    }
+
+    ((ngx_connection_t *) c)->buffer = b;
+
+    return b;
+}
+
+
+/* size bytes of c's pool for b; pos and last at start */
+__unsafe static ngx_int_t
+ngx_http_buf_alloc(const ngx_connection_t *c, ngx_buf_t *b, size_t size)
+{
+    u_char  *p;
+
+    p = ngx_palloc(c->pool, size);
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+
+    b->start = p;
+    b->end = p + size;
+    b->pos = p;
+    b->last = p;
+
+    return NGX_OK;
+}
+
+
+/*
+ * Gives b's memory back to c's pool if it is a large allocation, as nginx
+ * does to keep an idle connection small. nginx keeps the freed start and end
+ * (or pos and last) and marks the buffer by one null pointer; here all four
+ * are null, and the handlers that read again allocate
+ * client_header_buffer_size bytes, the size the buffer was made with.
+ */
+__unsafe static void
+ngx_http_buf_release(const ngx_connection_t *c, ngx_buf_t *b)
+{
+    if (ngx_pfree(c->pool, b->start) == NGX_OK) {
+        b->pos = NULL;
+        b->last = NULL;
+        b->start = NULL;
+        b->end = NULL;
+        return;
+    }
+
+    b->pos = b->start;
+    b->last = b->start;
+}
+
+
+/*
+ * A large header buffer for r: one from the http connection's free list, or
+ * a new one of c's pool while fewer than num are busy; it is put on the busy
+ * list. *rc is NGX_DECLINED when none can be had, NGX_ERROR on no memory.
+ * hc's chains and buffers are blocks of the connection's pool (hc is reached
+ * through r, so no type says which pool).
+ */
+__unsafe static ngx_buf_t *_Nullable
+ngx_http_large_header_buffer(const ngx_http_request_t *r,
+    ngx_http_core_srv_conf_t *_Static cscf, ngx_int_t *rc)
+{
+    ngx_buf_t              *b;
+    ngx_chain_t            *cl;
+    ngx_http_connection_t  *hc;
+
+    hc = r->http_connection;
+
+    if (hc->free) {
+        cl = hc->free;
+        hc->free = cl->next;
+
+        b = cl->buf;
+
+    } else if (hc->nbusy < cscf->large_client_header_buffers.num) {
+
+        b = ngx_create_temp_buf(r->connection->pool,
+                                cscf->large_client_header_buffers.size);
+        if (b == NULL) {
+            *rc = NGX_ERROR;
+            return NULL;
+        }
+
+        cl = ngx_alloc_chain_link(r->connection->pool);
+        if (cl == NULL) {
+            *rc = NGX_ERROR;
+            return NULL;
+        }
+
+        cl->buf = b;
+
+    } else {
+        *rc = NGX_DECLINED;
+        return NULL;
+    }
+
+    cl->next = hc->busy;
+    hc->busy = cl;
+    hc->nbusy++;
+
+    *rc = NGX_OK;
+
+    return b;
+}
+
+
+/*
+ * Keepalive with a pipelined request in a large header buffer: the other
+ * large buffers go to the free list, and only the one holding the next
+ * request stays busy (ngx_http_alloc_request reads it from there).
+ */
+__unsafe static ngx_int_t
+ngx_http_keep_pipelined_buffer(const ngx_http_request_t *r)
+{
+    ngx_buf_t              *b, *f;
+    ngx_chain_t            *cl, *ln;
+    ngx_connection_t       *c;
+    ngx_http_connection_t  *hc;
+
+    c = r->connection;
+    hc = r->http_connection;
+    b = r->header_in;
+
+    for (cl = hc->busy; cl; /* void */) {
+        ln = cl;
+        cl = cl->next;
+
+        if (ln->buf == b) {
+            ngx_free_chain(c->pool, ln);
+            continue;
+        }
+
+        f = ln->buf;
+        f->pos = f->start;
+        f->last = f->start;
+
+        ln->next = hc->free;
+        hc->free = ln;
+    }
+
+    cl = ngx_alloc_chain_link(c->pool);
+    if (cl == NULL) {
+        return NGX_ERROR;
+    }
+
+    cl->buf = b;
+    cl->next = NULL;
+
+    hc->busy = cl;
+    hc->nbusy = 1;
+
+    return NGX_OK;
+}
+
+
+/* an idle keepalive connection gives back its large header buffers */
+__unsafe static void
+ngx_http_free_large_buffers(const ngx_connection_t *c,
+    ngx_http_connection_t *_Unchecked hc)
+{
+    ngx_chain_t  *cl, *ln;
+
+    if (hc->free) {
+        for (cl = hc->free; cl; /* void */) {
+            ln = cl;
+            cl = cl->next;
+            ngx_pfree(c->pool, ln->buf->start);
+            ngx_free_chain(c->pool, ln);
+        }
+
+        hc->free = NULL;
+    }
+
+    if (hc->busy) {
+        for (cl = hc->busy; cl; /* void */) {
+            ln = cl;
+            cl = cl->next;
+            ngx_pfree(c->pool, ln->buf->start);
+            ngx_free_chain(c->pool, ln);
+        }
+
+        hc->busy = NULL;
+        hc->nbusy = 0;
+    }
+}
+
+
+/* reads the PROXY protocol header at the start of c's buffer; the offset of
+   the byte after it, or -1 on an error */
+__unsafe static ssize_t
+ngx_http_proxy_protocol_read(ngx_connection_t *c)
+{
+    u_char     *p;
+    ngx_buf_t  *b;
+
+    b = c->buffer;
+
+    p = ngx_proxy_protocol_read(c, b->pos, b->last);
+
+    if (p == NULL) {
+        return -1;
+    }
+
+    return p - c->buffer->start;
+}
+
+
+/* a server conf from the virtual names hash, the configuration's */
+__unsafe static ngx_http_core_srv_conf_t *_Static _Nullable
+ngx_http_virtual_names_find(ngx_http_virtual_names_t *_Static virtual_names,
+    ngx_str_t *host)
+{
+    return ngx_hash_find_combined(&virtual_names->names,
+                                  ngx_hash_key(host->data, host->len),
+                                  host->data, host->len);
+}
+
+
+/* ngx_tcp_nodelay_and_tcp_nopush, set once when the worker starts */
+static ngx_uint_t
+ngx_http_tcp_nodelay_and_tcp_nopush(void)
+{
+    __unsafe {
+        return ngx_tcp_nodelay_and_tcp_nopush;
+    }
+}
+
+
+/* SO_LINGER off with a zero timeout: a timed out connection is reset */
+__unsafe static void
+ngx_http_reset_on_close(const ngx_connection_t *c, const ngx_log_t *log)
+{
+    struct linger  linger;
+
+    linger.l_onoff = 1;
+    linger.l_linger = 0;
+
+    if (setsockopt(c->fd, SOL_SOCKET, SO_LINGER,
+                   (const void *) &linger, sizeof(struct linger)) == -1)
+    {
+        NGX_SAFE_LOG(NGX_LOG_ALERT, log, ngx_socket_errno,
+                      "setsockopt(SO_LINGER) failed");
+    }
+}
+
+
+/* the early read predicates of the server, the configuration's */
+__unsafe static ngx_int_t
+ngx_http_test_early_read(ngx_http_request_t *r,
+    ngx_http_core_srv_conf_t *_Static cscf)
+{
+    return ngx_http_test_predicates(r, cscf->client_body_early_read);
+}
+
+
+/* nginx's request handlers, called from a function of this file so that
+   one of this program is stored */
+static void
+ngx_http_run_phases_handler(ngx_http_request_t *r)
+{
+    ngx_http_core_run_phases(r);
+}
+
+
+static void
+ngx_http_discarded_body_handler(ngx_http_request_t *r)
+{
+    ngx_http_discarded_request_body_handler(r);
+}
+
+
+/* reads the body, then runs the phases: ngx_http_handler, declared with a
+   checked parameter, cast to the body handler type it is */
+__unsafe static ngx_int_t
+ngx_http_read_early_body_then_run(ngx_http_request_t *r)
+{
+    return ngx_http_read_client_request_body(r,
+                       (ngx_http_client_body_handler_pt) ngx_http_handler);
+}
+
+
+/* the log ctx's back pointers, followed only by the log handlers */
+static ngx_connection_t *
+ngx_http_log_ctx_connection(const ngx_http_log_ctx_t *ctx)
+{
+    __unsafe {
+        return ctx->connection;
+    }
+}
+
+
+/* ---- the request lifetime ---- */
+
+
+void
+ngx_http_init_connection(ngx_connection_t *c)
+{
+    ngx_uint_t                 i;
+    ngx_event_t               *rev;
+    struct sockaddr_in        *sin;
+    ngx_http_port_t           *port;
+    ngx_http_in_addr_t        *__bidi_indexable addr;
+    ngx_http_log_ctx_t        *ctx;
+    ngx_http_connection_t     *hc;
+    ngx_http_core_srv_conf_t  *_Static cscf;
+#if (NGX_HAVE_INET6)
+    struct sockaddr_in6       *sin6;
+    ngx_http_in6_addr_t       *__bidi_indexable addr6;
+#endif
+
+    hc = ngx_http_connection_alloc(c);
+    if (hc == NULL) {
+        ngx_http_close_connection(c);
+        return;
+    }
+
+    ngx_http_conn_set_hc(c, hc);
+
+    /* find the server configuration for the address:port */
+
+    port = ngx_http_listening_port(c->listening);
+
+    if (port->naddrs > 1) {
+
+        /*
+         * there are several addresses on this port and one of them
+         * is an "*:port" wildcard so getsockname() in ngx_http_server_addr()
+         * is required to determine a server address
+         */
+
+        if (ngx_connection_local_sockaddr(c, NULL, 0) != NGX_OK) {
+            ngx_http_close_connection(c);
+            return;
+        }
+
+        hc = ngx_http_conn_hc(c);
+        port = ngx_http_listening_port(c->listening);
+
+        switch (ngx_safe_connection_local_sockaddr(c)->sa_family) {
+
+#if (NGX_HAVE_INET6)
+        case AF_INET6:
+            sin6 = ngx_safe_sockaddr_in6(
+                                       ngx_safe_connection_local_sockaddr(c));
+
+            addr6 = ngx_http_port_addrs6(port);
+
+            /* the last address is "*" */
+
+            for (i = 0; i < port->naddrs - 1; i++) {
+                if (ngx_http_in6_addr_eq(&addr6[i].addr6, &sin6->sin6_addr)) {
+                    break;
+                }
+            }
+
+            hc->addr_conf = ngx_http_addr_conf_static(&addr6[i].conf);
+
+            break;
+#endif
+
+        default: /* AF_INET */
+            sin = ngx_safe_sockaddr_in(ngx_safe_connection_local_sockaddr(c));
+
+            addr = ngx_http_port_addrs(port);
+
+            /* the last address is "*" */
+
+            for (i = 0; i < port->naddrs - 1; i++) {
+                if (addr[i].addr == sin->sin_addr.s_addr) {
+                    break;
+                }
+            }
+
+            hc->addr_conf = ngx_http_addr_conf_static(&addr[i].conf);
+
+            break;
+        }
+
+    } else {
+
+        switch (ngx_safe_connection_local_sockaddr(c)->sa_family) {
+
+#if (NGX_HAVE_INET6)
+        case AF_INET6:
+            addr6 = ngx_http_port_addrs6(port);
+            hc->addr_conf = ngx_http_addr_conf_static(&addr6[0].conf);
+            break;
+#endif
+
+        default: /* AF_INET */
+            addr = ngx_http_port_addrs(port);
+            hc->addr_conf = ngx_http_addr_conf_static(&addr[0].conf);
+            break;
+        }
+    }
+
+    /* the default server configuration for the address:port */
+    hc->conf_ctx = ngx_http_srv_conf_ctx(hc->addr_conf->default_server);
+
+    ctx = ngx_http_log_ctx_alloc(c);
+    if (ctx == NULL) {
+        ngx_http_close_connection(c);
+        return;
+    }
+
+    ctx->connection = c;
+    ctx->request = NULL;
+    ctx->current_request = NULL;
+
+    c->log->connection = c->number;
+    ngx_http_log_ctx_set(c->log, ctx);
+    ngx_safe_log_set_handler(c->log, ngx_http_log_error);
+    ngx_safe_log_set_action(c->log, "waiting for request");
+
+    c->log_error = NGX_ERROR_INFO;
+
+    hc = ngx_http_conn_hc(c);
+
+    rev = c->read;
+    ngx_http_set_event_handler(rev, ngx_http_wait_request_handler);
+    ngx_http_set_event_handler(c->write, ngx_http_empty_handler);
+
+#if (NGX_HTTP_V3)
+    if (hc->addr_conf->quic) {
+        ngx_http_v3_init_stream(c);
+        return;
+    }
+#endif
+
+#if (NGX_HTTP_SSL)
+    if (hc->addr_conf->ssl) {
+        hc->ssl = 1;
+        c->log->action = "SSL handshaking";
+        rev->handler = ngx_http_ssl_handshake;
+    }
+#endif
+
+    if (hc->addr_conf->proxy_protocol) {
+        hc->proxy_protocol = 1;
+        ngx_safe_log_set_action(c->log, "reading PROXY protocol");
+    }
+
+    if (rev->ready) {
+        /* the deferred accept() */
+
+        if (ngx_safe_use_accept_mutex()) {
+            ngx_safe_post_event(rev);
+            return;
+        }
+
+        ngx_safe_event_call(rev);
+        return;
+    }
+
+    cscf = ngx_http_ctx_srv_conf(hc->conf_ctx);
+
+    ngx_safe_add_timer(rev, cscf->client_header_timeout);
+
+    c = ngx_safe_event_connection(rev);
+
+    ngx_reusable_connection(c, 1);
+
+    if (ngx_handle_read_event(c->read, 0) != NGX_OK) {
+        ngx_http_close_connection(c);
+        return;
+    }
+}
+
+
+static void
+ngx_http_wait_request_handler(ngx_event_t *rev)
+{
+    size_t                     size;
+    ssize_t                    n, off;
+    ngx_buf_t                 *b;
+    ngx_connection_t          *c;
+    ngx_http_request_t        *r;
+    ngx_http_connection_t     *hc;
+#if (NGX_HTTP_V2)
+    ngx_http_v2_srv_conf_t    *h2scf;
+#endif
+    ngx_http_core_srv_conf_t  *_Static cscf;
+
+    c = ngx_safe_event_connection(rev);
+
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0, "http wait request handler");
+
+    if (rev->timedout) {
+        NGX_SAFE_LOG(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT, "client timed out");
+        ngx_http_close_connection(c);
+        return;
+    }
+
+    if (c->close) {
+        ngx_http_close_connection(c);
+        return;
+    }
+
+    hc = ngx_http_conn_hc(c);
+    cscf = ngx_http_ctx_srv_conf(hc->conf_ctx);
+
+    size = cscf->client_header_buffer_size;
+
+    b = c->buffer;
+
+    if (b == NULL) {
+        b = ngx_http_conn_create_buffer(c, size);
+        if (b == NULL) {
+            ngx_http_close_connection(c);
+            return;
+        }
+
+    } else if (b->start == NULL) {
+
+        if (ngx_http_buf_alloc(c, b, size) != NGX_OK) {
+            ngx_http_close_connection(c);
+            return;
+        }
+    }
+
+    n = ngx_safe_connection_recv(c, ngx_http_buf_free_space(b),
+                                 b->end - b->last);
+
+    if (n == NGX_AGAIN) {
+
+        if (!rev->timer_set) {
+            ngx_safe_add_timer(rev, cscf->client_header_timeout);
+            c = ngx_safe_event_connection(rev);
+            ngx_reusable_connection(c, 1);
+        }
+
+        if (ngx_handle_read_event(rev, 0) != NGX_OK) {
+            ngx_http_close_connection(ngx_safe_event_connection(rev));
+            return;
+        }
+
+        c = ngx_safe_event_connection(rev);
+
+        b = ngx_http_conn_buffer(c);
+
+        if (b->pos == b->last) {
+
+            /*
+             * We are trying to not hold c->buffer's memory for an
+             * idle connection.
+             */
+
+            ngx_http_buf_release(c, b);
+        }
+
+        return;
+    }
+
+    if (n == NGX_ERROR) {
+        ngx_http_close_connection(c);
+        return;
+    }
+
+    if (n == 0) {
+        NGX_SAFE_LOG(NGX_LOG_INFO, c->log, 0,
+                      "client closed connection");
+        ngx_http_close_connection(c);
+        return;
+    }
+
+    ngx_safe_buf_set_data(b, b->pos - b->start, b->last - b->start + n);
+
+    if (hc->proxy_protocol) {
+        hc->proxy_protocol = 0;
+
+        off = ngx_http_proxy_protocol_read(c);
+
+        if (off < 0) {
+            ngx_http_close_connection(c);
+            return;
+        }
+
+        b = ngx_http_conn_buffer(c);
+
+        ngx_safe_buf_set_data(b, off, b->last - b->start);
+
+        if (b->pos == b->last) {
+            ngx_safe_log_set_action(c->log, "waiting for request");
+            ngx_safe_buf_set_data(b, 0, 0);
+            ngx_safe_post_event(rev);
+            return;
+        }
+    }
+
+#if (NGX_HTTP_V2)
+
+    h2scf = ngx_http_get_module_srv_conf(hc->conf_ctx, ngx_http_v2_module);
+
+    if (!hc->ssl && (h2scf->enable || hc->addr_conf->http2)) {
+
+        size = ngx_min(sizeof(NGX_HTTP_V2_PREFACE) - 1,
+                       (size_t) (b->last - b->pos));
+
+        if (ngx_memcmp(b->pos, NGX_HTTP_V2_PREFACE, size) == 0) {
+
+            if (size == sizeof(NGX_HTTP_V2_PREFACE) - 1) {
+                ngx_http_v2_init(rev);
+                return;
+            }
+
+            ngx_post_event(rev, &ngx_posted_events);
+            return;
+        }
+    }
+
+#endif
+
+    ngx_safe_log_set_action(c->log, "reading client request line");
+
+    ngx_reusable_connection(c, 0);
+
+    r = ngx_http_create_request(c);
+    if (r == NULL) {
+        ngx_http_close_connection(c);
+        return;
+    }
+
+    ngx_http_conn_set_request(c, r);
+
+    ngx_http_set_event_handler(rev, ngx_http_process_request_line);
+    ngx_http_process_request_line(rev);
+}
+
+
+ngx_http_request_t *
+ngx_http_create_request(ngx_connection_t *c)
+{
+    ngx_http_request_t        *r;
+    ngx_http_core_loc_conf_t  *_Static clcf;
+
+    r = ngx_http_alloc_request(c);
+    if (r == NULL) {
+        return NULL;
+    }
+
+    c->requests++;
+
+    clcf = ngx_http_loc_conf(r);
+
+    ngx_http_set_connection_log(c, clcf);
+
+    ngx_http_log_set_request(c, r);
+
+#if (NGX_STAT_STUB)
+    (void) ngx_atomic_fetch_add(ngx_stat_reading, 1);
+    r->stat_reading = 1;
+    (void) ngx_atomic_fetch_add(ngx_stat_requests, 1);
+#endif
+
+    return r;
+}
+
+
+static ngx_http_request_t *_Nullable
+ngx_http_alloc_request(ngx_connection_t *c)
+{
+    ngx_time_t           tp;
+    ngx_http_request_t  *r;
+
+    /* c->data is the http connection here: the request is made from it */
+    (void) ngx_http_conn_hc(c);
+
+    r = ngx_http_request_make(c);
+    if (r == NULL) {
         return NULL;
     }
 
@@ -643,12 +1732,11 @@ ngx_http_alloc_request(ngx_connection_t *c)
     }
 #endif
 
-    r->main = r;
     r->count = 1;
 
-    tp = ngx_timeofday();
-    r->start_sec = tp->sec;
-    r->start_msec = tp->msec;
+    tp = ngx_safe_timeofday();
+    r->start_sec = tp.sec;
+    r->start_msec = tp.msec;
 
     r->method = NGX_HTTP_UNKNOWN;
     r->http_version = NGX_HTTP_VERSION_10;
@@ -662,8 +1750,6 @@ ngx_http_alloc_request(ngx_connection_t *c)
     r->subrequests = NGX_HTTP_MAX_SUBREQUESTS + 1;
 
     r->http_state = NGX_HTTP_READING_REQUEST_STATE;
-
-    r->log_handler = ngx_http_log_error_handler;
 
     return r;
 }
@@ -692,7 +1778,7 @@ ngx_http_ssl_handshake(ngx_event_t *rev)
                    "http check ssl handshake");
 
     if (rev->timedout) {
-        ngx_log_error(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT, "client timed out");
+        NGX_SAFE_LOG(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT, "client timed out");
         ngx_http_close_connection(c);
         return;
     }
@@ -816,7 +1902,7 @@ ngx_http_ssl_handshake(ngx_event_t *rev)
         return;
     }
 
-    ngx_log_error(NGX_LOG_INFO, c->log, 0, "client closed connection");
+    NGX_SAFE_LOG(NGX_LOG_INFO, c->log, 0, "client closed connection");
     ngx_http_close_connection(c);
 }
 
@@ -873,7 +1959,7 @@ ngx_http_ssl_handshake_handler(ngx_connection_t *c)
     }
 
     if (c->read->timedout) {
-        ngx_log_error(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT, "client timed out");
+        NGX_SAFE_LOG(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT, "client timed out");
     }
 
     ngx_http_close_connection(c);
@@ -951,8 +2037,8 @@ ngx_http_ssl_servername(ngx_ssl_conn_t *ssl_conn, int *ad, void *arg)
         goto done;
     }
 
-    rc = ngx_http_find_virtual_server(c, hc->addr_conf->virtual_names, &host,
-                                      NULL, &cscf);
+    cscf = ngx_http_find_virtual_server(c, hc->addr_conf->virtual_names,
+                                        &host, NULL, &rc);
 
     if (rc == NGX_ERROR) {
         goto error;
@@ -1114,21 +2200,23 @@ failed:
 static void
 ngx_http_process_request_line(ngx_event_t *rev)
 {
+    size_t               s, e;
     ssize_t              n;
     ngx_int_t            rc, rv;
     ngx_str_t            host;
     in_port_t            port;
+    ngx_buf_t           *b;
     ngx_connection_t    *c;
     ngx_http_request_t  *r;
 
-    c = rev->data;
-    r = c->data;
+    c = ngx_safe_event_connection(rev);
+    r = ngx_http_conn_request(c);
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, rev->log, 0,
                    "http process request line");
 
     if (rev->timedout) {
-        ngx_log_error(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT, "client timed out");
+        NGX_SAFE_LOG(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT, "client timed out");
         c->timedout = 1;
         ngx_http_close_request(r, NGX_HTTP_REQUEST_TIME_OUT);
         return;
@@ -1146,44 +2234,52 @@ ngx_http_process_request_line(ngx_event_t *rev)
             }
         }
 
-        rc = ngx_http_parse_request_line(r, r->header_in);
+        rc = ngx_http_parse_request_line_in(r);
 
         if (rc == NGX_OK) {
 
             /* the request line has been parsed successfully */
 
-            r->request_line.len = r->request_end - r->request_start;
-            r->request_line.data = r->request_start;
-            r->request_length = r->header_in->pos - r->request_start;
+            b = ngx_http_header_in(r);
+
+            s = ngx_http_buf_off(b, r->request_start);
+            e = ngx_http_buf_off(b, r->request_end);
+
+            ngx_http_buf_str(&r->request_line, b, s, e);
+            r->request_length = (b->pos - b->start) - s;
 
             ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
                            "http request line: \"%V\"", &r->request_line);
 
-            r->method_name.len = r->method_end - r->request_start + 1;
-            r->method_name.data = r->request_line.data;
+            ngx_http_buf_str(&r->method_name, b, s,
+                             ngx_http_buf_off(b, r->method_end) + 1);
 
             if (r->http_protocol.data) {
-                r->http_protocol.len = r->request_end - r->http_protocol.data;
+                ngx_http_buf_str(&r->http_protocol, b,
+                                 ngx_http_protocol_off(b, r), e);
             }
 
             if (ngx_http_process_request_uri(r) != NGX_OK) {
                 break;
             }
 
+            b = ngx_http_header_in(r);
+
             if (r->schema_end) {
-                r->schema.len = r->schema_end - r->schema_start;
-                r->schema.data = r->schema_start;
+                ngx_http_buf_str(&r->schema, b,
+                                 ngx_http_buf_off(b, r->schema_start),
+                                 ngx_http_buf_off(b, r->schema_end));
             }
 
             if (r->host_end) {
 
-                host.len = r->host_end - r->host_start;
-                host.data = r->host_start;
+                ngx_http_buf_str(&host, b, ngx_http_buf_off(b, r->host_start),
+                                 ngx_http_buf_off(b, r->host_end));
 
                 rc = ngx_http_validate_host(&host, &port, r->pool, 0);
 
                 if (rc == NGX_DECLINED) {
-                    ngx_log_error(NGX_LOG_INFO, c->log, 0,
+                    NGX_SAFE_LOG(NGX_LOG_INFO, c->log, 0,
                                   "client sent invalid host in request line");
                     ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
                     break;
@@ -1198,15 +2294,17 @@ ngx_http_process_request_line(ngx_event_t *rev)
                     break;
                 }
 
-                r->headers_in.server = host;
+                /* host is in the header buffer or the request's pool */
+                ngx_safe_str_set(&r->headers_in.server, host.data, host.len);
                 r->port = port;
             }
 
             if (r->http_version < NGX_HTTP_VERSION_10) {
 
-                if (r->headers_in.server.len == 0
-                    && ngx_http_set_virtual_server(r, &r->headers_in.server)
-                       == NGX_ERROR)
+                host = r->headers_in.server;
+
+                if (host.len == 0
+                    && ngx_http_set_virtual_server(r, &host) == NGX_ERROR)
                 {
                     break;
                 }
@@ -1216,17 +2314,16 @@ ngx_http_process_request_line(ngx_event_t *rev)
             }
 
 
-            if (ngx_list_init(&r->headers_in.headers, r->pool, 20,
-                              sizeof(ngx_table_elt_t))
+            if (ngx_http_header_list_init(&r->headers_in.headers, r->pool, 20)
                 != NGX_OK)
             {
                 ngx_http_close_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
                 break;
             }
 
-            c->log->action = "reading client request headers";
+            ngx_safe_log_set_action(c->log, "reading client request headers");
 
-            rev->handler = ngx_http_process_request_headers;
+            ngx_http_set_event_handler(rev, ngx_http_process_request_headers);
             ngx_http_process_request_headers(rev);
 
             break;
@@ -1236,7 +2333,7 @@ ngx_http_process_request_line(ngx_event_t *rev)
 
             /* there was error while a request line parsing */
 
-            ngx_log_error(NGX_LOG_INFO, c->log, 0,
+            NGX_SAFE_LOG_TABLE(NGX_LOG_INFO, c->log, 0,
                           ngx_http_client_errors[rc - NGX_HTTP_CLIENT_ERROR]);
 
             if (rc == NGX_HTTP_PARSE_INVALID_VERSION) {
@@ -1251,7 +2348,9 @@ ngx_http_process_request_line(ngx_event_t *rev)
 
         /* NGX_AGAIN: a request line parsing is still incomplete */
 
-        if (r->header_in->pos == r->header_in->end) {
+        b = ngx_http_header_in(r);
+
+        if (b->pos == b->end) {
 
             rv = ngx_http_alloc_large_header_buffer(r, 1);
 
@@ -1261,10 +2360,13 @@ ngx_http_process_request_line(ngx_event_t *rev)
             }
 
             if (rv == NGX_DECLINED) {
-                r->request_line.len = r->header_in->end - r->request_start;
-                r->request_line.data = r->request_start;
+                b = ngx_http_header_in(r);
 
-                ngx_log_error(NGX_LOG_INFO, c->log, 0,
+                ngx_http_buf_str(&r->request_line, b,
+                                 ngx_http_buf_off(b, r->request_start),
+                                 b->end - b->start);
+
+                NGX_SAFE_LOG(NGX_LOG_INFO, c->log, 0,
                               "client sent too long URI");
                 ngx_http_finalize_request(r, NGX_HTTP_REQUEST_URI_TOO_LARGE);
                 break;
@@ -1272,66 +2374,85 @@ ngx_http_process_request_line(ngx_event_t *rev)
         }
     }
 
+    c = ngx_safe_event_connection(rev);
+
     ngx_http_run_posted_requests(c);
 }
 
 
+/*
+ * The URI parts from the parser's positions, which for HTTP/1 are in
+ * r->header_in (HTTP/2 and HTTP/3, not built, keep theirs elsewhere and
+ * would need their buffer here).
+ */
 ngx_int_t
 ngx_http_process_request_uri(ngx_http_request_t *r)
 {
-    ngx_http_core_srv_conf_t  *cscf;
+    u_char                    *p;
+    size_t                     len, us, ue, x;
+    ngx_buf_t                 *b;
+    ngx_http_core_srv_conf_t  *_Static cscf;
+
+    b = ngx_http_header_in(r);
+
+    us = ngx_http_buf_off(b, r->uri_start);
+    ue = ngx_http_buf_off(b, r->uri_end);
 
     if (r->args_start) {
-        r->uri.len = r->args_start - 1 - r->uri_start;
+        len = ngx_http_buf_off(b, r->args_start) - 1 - us;
     } else {
-        r->uri.len = r->uri_end - r->uri_start;
+        len = ue - us;
     }
 
     if (r->complex_uri || r->quoted_uri || r->empty_path_in_uri) {
 
         if (r->empty_path_in_uri) {
-            r->uri.len++;
+            len++;
         }
 
-        r->uri.data = ngx_pnalloc(r->pool, r->uri.len);
-        if (r->uri.data == NULL) {
+        p = ngx_http_pnalloc(r, len);
+        if (p == NULL) {
             ngx_http_close_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
             return NGX_ERROR;
         }
 
-        cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
+        /* a block of the request's pool */
+        ngx_safe_str_set(&r->uri, p, len);
+
+        cscf = ngx_http_srv_conf(r);
 
         if (ngx_http_parse_complex_uri(r, cscf->merge_slashes) != NGX_OK) {
-            r->uri.len = 0;
+            ngx_safe_str_shrink(&r->uri, 0);
 
-            ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+            NGX_SAFE_LOG(NGX_LOG_INFO, r->connection->log, 0,
                           "client sent invalid request");
             ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
             return NGX_ERROR;
         }
 
+        b = ngx_http_header_in(r);
+
     } else {
-        r->uri.data = r->uri_start;
+        ngx_http_buf_str(&r->uri, b, us, us + len);
     }
 
-    r->unparsed_uri.len = r->uri_end - r->uri_start;
-    r->unparsed_uri.data = r->uri_start;
+    ngx_http_buf_str(&r->unparsed_uri, b, us, ue);
 
     r->valid_unparsed_uri = r->empty_path_in_uri ? 0 : 1;
 
     if (r->uri_ext) {
-        if (r->args_start) {
-            r->exten.len = r->args_start - 1 - r->uri_ext;
-        } else {
-            r->exten.len = r->uri_end - r->uri_ext;
-        }
+        x = ngx_http_buf_off(b, r->uri_ext);
 
-        r->exten.data = r->uri_ext;
+        if (r->args_start) {
+            ngx_http_buf_str(&r->exten, b, x,
+                             ngx_http_buf_off(b, r->args_start) - 1);
+        } else {
+            ngx_http_buf_str(&r->exten, b, x, ue);
+        }
     }
 
     if (r->args_start && r->uri_end > r->args_start) {
-        r->args.len = r->uri_end - r->args_start;
-        r->args.data = r->args_start;
+        ngx_http_buf_str(&r->args, b, ngx_http_buf_off(b, r->args_start), ue);
     }
 
 #if (NGX_WIN32)
@@ -1351,7 +2472,7 @@ ngx_http_process_request_uri(ngx_http_request_t *r)
              */
 
             if (p < last && *p == '$') {
-                ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                NGX_SAFE_LOG(NGX_LOG_INFO, r->connection->log, 0,
                               "client sent unsafe win32 URI");
                 ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
                 return NGX_ERROR;
@@ -1400,31 +2521,32 @@ ngx_http_process_request_uri(ngx_http_request_t *r)
 static void
 ngx_http_process_request_headers(ngx_event_t *rev)
 {
-    u_char                     *p;
-    size_t                      len;
+    u_char                     *lc;
+    size_t                      len, ns, ne, vs, ve;
     ssize_t                     n;
     ngx_int_t                   rc, rv;
+    ngx_buf_t                  *b;
     ngx_table_elt_t            *h;
     ngx_connection_t           *c;
-    ngx_http_header_t          *hh;
+    ngx_http_header_t          *_Static _Nullable hh;
     ngx_http_request_t         *r;
-    ngx_http_core_srv_conf_t   *cscf;
-    ngx_http_core_main_conf_t  *cmcf;
+    ngx_http_core_srv_conf_t   *_Static cscf;
+    ngx_http_core_main_conf_t  *_Static cmcf;
 
-    c = rev->data;
-    r = c->data;
+    c = ngx_safe_event_connection(rev);
+    r = ngx_http_conn_request(c);
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, rev->log, 0,
                    "http process request header line");
 
     if (rev->timedout) {
-        ngx_log_error(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT, "client timed out");
+        NGX_SAFE_LOG(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT, "client timed out");
         c->timedout = 1;
         ngx_http_close_request(r, NGX_HTTP_REQUEST_TIME_OUT);
         return;
     }
 
-    cmcf = ngx_http_get_module_main_conf(r, ngx_http_core_module);
+    cmcf = ngx_http_main_conf(r);
 
     rc = NGX_AGAIN;
 
@@ -1432,7 +2554,9 @@ ngx_http_process_request_headers(ngx_event_t *rev)
 
         if (rc == NGX_AGAIN) {
 
-            if (r->header_in->pos == r->header_in->end) {
+            b = ngx_http_header_in(r);
+
+            if (b->pos == b->end) {
 
                 rv = ngx_http_alloc_large_header_buffer(r, 0);
 
@@ -1442,27 +2566,28 @@ ngx_http_process_request_headers(ngx_event_t *rev)
                 }
 
                 if (rv == NGX_DECLINED) {
-                    p = r->header_name_start;
-
                     r->lingering_close = 1;
 
-                    if (p == NULL) {
-                        ngx_log_error(NGX_LOG_INFO, c->log, 0,
+                    if (r->header_name_start == NULL) {
+                        NGX_SAFE_LOG(NGX_LOG_INFO, c->log, 0,
                                       "client sent too large request");
                         ngx_http_finalize_request(r,
                                             NGX_HTTP_REQUEST_HEADER_TOO_LARGE);
                         break;
                     }
 
-                    len = r->header_in->end - p;
+                    b = ngx_http_header_in(r);
+
+                    ns = ngx_http_buf_off(b, r->header_name_start);
+                    len = (b->end - b->start) - ns;
 
                     if (len > NGX_MAX_ERROR_STR - 300) {
                         len = NGX_MAX_ERROR_STR - 300;
                     }
 
-                    ngx_log_error(NGX_LOG_INFO, c->log, 0,
-                                "client sent too long header line: \"%*s...\"",
-                                len, r->header_name_start);
+                    NGX_SAFE_LOG(NGX_LOG_INFO, c->log, 0,
+                                 "client sent too long header line: \"%*s...\"",
+                                 NGX_SAFE_BYTES(b->start + ns, len));
 
                     ngx_http_finalize_request(r,
                                             NGX_HTTP_REQUEST_HEADER_TOO_LARGE);
@@ -1478,23 +2603,27 @@ ngx_http_process_request_headers(ngx_event_t *rev)
         }
 
         /* the host header could change the server configuration context */
-        cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
+        cscf = ngx_http_srv_conf(r);
 
-        rc = ngx_http_parse_header_line(r, r->header_in,
-                                        cscf->underscores_in_headers);
+        rc = ngx_http_parse_header_line_in(r, cscf->underscores_in_headers);
 
         if (rc == NGX_OK) {
 
-            r->request_length += r->header_in->pos - r->header_name_start;
+            b = ngx_http_header_in(r);
+
+            ns = ngx_http_buf_off(b, r->header_name_start);
+
+            r->request_length += (b->pos - b->start) - ns;
 
             if (r->invalid_header && cscf->ignore_invalid_headers) {
 
                 /* there was error while a header line parsing */
 
-                ngx_log_error(NGX_LOG_INFO, c->log, 0,
-                              "client sent invalid header line: \"%*s\"",
-                              r->header_end - r->header_name_start,
-                              r->header_name_start);
+                ve = ngx_http_buf_off(b, r->header_end);
+
+                NGX_SAFE_LOG(NGX_LOG_INFO, c->log, 0,
+                             "client sent invalid header line: \"%*s\"",
+                             NGX_SAFE_BYTES(b->start + ns, ve - ns));
                 continue;
             }
 
@@ -1502,14 +2631,18 @@ ngx_http_process_request_headers(ngx_event_t *rev)
 
             if (r->headers_in.count++ >= cscf->max_headers) {
                 r->lingering_close = 1;
-                ngx_log_error(NGX_LOG_INFO, c->log, 0,
+                NGX_SAFE_LOG(NGX_LOG_INFO, c->log, 0,
                               "client sent too many header lines");
                 ngx_http_finalize_request(r,
                                           NGX_HTTP_REQUEST_HEADER_TOO_LARGE);
                 break;
             }
 
-            h = ngx_list_push(&r->headers_in.headers);
+            ne = ngx_http_buf_off(b, r->header_name_end);
+            vs = ngx_http_buf_off(b, r->header_start);
+            ve = ngx_http_buf_off(b, r->header_end);
+
+            h = ngx_http_header_list_push(&r->headers_in.headers);
             if (h == NULL) {
                 ngx_http_close_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
                 break;
@@ -1517,37 +2650,37 @@ ngx_http_process_request_headers(ngx_event_t *rev)
 
             h->hash = r->header_hash;
 
-            h->key.len = r->header_name_end - r->header_name_start;
-            h->key.data = r->header_name_start;
-            h->key.data[h->key.len] = '\0';
+            /* the name and the value stay in the header buffer, each cut by
+               a NUL written over the byte after it (':' or CR/LF) */
 
-            h->value.len = r->header_end - r->header_start;
-            h->value.data = r->header_start;
-            h->value.data[h->value.len] = '\0';
+            b = ngx_http_header_in(r);
 
-            h->lowcase_key = ngx_pnalloc(r->pool, h->key.len);
-            if (h->lowcase_key == NULL) {
+            ngx_http_buf_str(&h->key, b, ns, ne);
+            b->start[ne] = '\0';
+
+            ngx_http_buf_str(&h->value, b, vs, ve);
+            b->start[ve] = '\0';
+
+            lc = ngx_http_pnalloc(r, h->key.len);
+            if (lc == NULL) {
                 ngx_http_close_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
                 break;
             }
 
+            h->lowcase_key = lc;
+
             if (h->key.len == r->lowcase_index) {
-                ngx_memcpy(h->lowcase_key, r->lowcase_header, h->key.len);
+                ngx_memcpy(lc, r->lowcase_header, h->key.len);
 
             } else {
-                ngx_strlow(h->lowcase_key, h->key.data, h->key.len);
+                ngx_strlow(lc, h->key.data, h->key.len);
             }
 
-            hh = ngx_hash_find(&cmcf->headers_in_hash, h->hash,
-                               h->lowcase_key, h->key.len);
+            hh = ngx_http_headers_in_find(cmcf, h->hash, lc, h->key.len);
 
-            if (hh && hh->handler(r, h, hh->offset) != NGX_OK) {
+            if (hh && ngx_http_header_call(hh, r, h) != NGX_OK) {
                 break;
             }
-
-            ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                           "http header: \"%V: %V\"",
-                           &h->key, &h->value);
 
             continue;
         }
@@ -1559,7 +2692,10 @@ ngx_http_process_request_headers(ngx_event_t *rev)
             ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                            "http header done");
 
-            r->request_length += r->header_in->pos - r->header_name_start;
+            b = ngx_http_header_in(r);
+
+            r->request_length += (b->pos - b->start)
+                                 - ngx_http_buf_off(b, r->header_name_start);
 
             r->http_state = NGX_HTTP_PROCESS_REQUEST_STATE;
 
@@ -1583,10 +2719,15 @@ ngx_http_process_request_headers(ngx_event_t *rev)
 
         /* rc == NGX_HTTP_PARSE_INVALID_HEADER */
 
-        ngx_log_error(NGX_LOG_INFO, c->log, 0,
-                      "client sent invalid header line: \"%*s\\x%02xd...\"",
-                      r->header_end - r->header_name_start,
-                      r->header_name_start, *r->header_end);
+        b = ngx_http_header_in(r);
+
+        ns = ngx_http_buf_off(b, r->header_name_start);
+        ve = ngx_http_buf_off(b, r->header_end);
+
+        NGX_SAFE_LOG(NGX_LOG_INFO, c->log, 0,
+                     "client sent invalid header line: \"%*s\\x%02xd...\"",
+                     NGX_SAFE_BYTES(b->start + ns, ve - ns),
+                     NGX_SAFE_CINT(b->start[ve]));
 
         ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
         break;
@@ -1600,34 +2741,38 @@ static ssize_t
 ngx_http_read_request_header(ngx_http_request_t *r)
 {
     ssize_t                    n;
+    ngx_buf_t                 *b;
     ngx_event_t               *rev;
     ngx_connection_t          *c;
-    ngx_http_core_srv_conf_t  *cscf;
+    ngx_http_core_srv_conf_t  *_Static cscf;
 
     c = r->connection;
     rev = c->read;
+    b = ngx_http_header_in(r);
 
-    n = r->header_in->last - r->header_in->pos;
+    n = b->last - b->pos;
 
     if (n > 0) {
         return n;
     }
 
     if (rev->ready) {
-        n = c->recv(c, r->header_in->last,
-                    r->header_in->end - r->header_in->last);
+        n = ngx_safe_connection_recv(c, ngx_http_buf_free_space(b),
+                                     b->end - b->last);
     } else {
         n = NGX_AGAIN;
     }
 
     if (n == NGX_AGAIN) {
         if (!rev->timer_set) {
-            cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
-            ngx_add_timer(rev, cscf->client_header_timeout);
+            cscf = ngx_http_srv_conf(r);
+            ngx_safe_add_timer(rev, cscf->client_header_timeout);
         }
 
         if (ngx_handle_read_event(rev, 0) != NGX_OK) {
-            ngx_http_close_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
+            c = ngx_safe_event_connection(rev);
+            ngx_http_close_request(ngx_http_conn_request(c),
+                                   NGX_HTTP_INTERNAL_SERVER_ERROR);
             return NGX_ERROR;
         }
 
@@ -1635,19 +2780,19 @@ ngx_http_read_request_header(ngx_http_request_t *r)
     }
 
     if (n == 0) {
-        ngx_log_error(NGX_LOG_INFO, c->log, 0,
+        NGX_SAFE_LOG(NGX_LOG_INFO, c->log, 0,
                       "client prematurely closed connection");
     }
 
     if (n == 0 || n == NGX_ERROR) {
         c->error = 1;
-        c->log->action = "reading client request headers";
+        ngx_safe_log_set_action(c->log, "reading client request headers");
 
         ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
         return NGX_ERROR;
     }
 
-    r->header_in->last += n;
+    ngx_safe_buf_set_data(b, b->pos - b->start, b->last - b->start + n);
 
     return n;
 }
@@ -1657,74 +2802,46 @@ static ngx_int_t
 ngx_http_alloc_large_header_buffer(ngx_http_request_t *r,
     ngx_uint_t request_line)
 {
-    u_char                    *old, *new;
-    ngx_buf_t                 *b;
-    ngx_chain_t               *cl;
-    ngx_http_connection_t     *hc;
-    ngx_http_core_srv_conf_t  *cscf;
+    u_char                    *_Unchecked _Nullable old;
+    u_char                    *_Unchecked new;
+    size_t                     oldoff, pos, n;
+    ngx_int_t                  rc;
+    ngx_buf_t                 *b, *hb;
+    ngx_http_core_srv_conf_t  *_Static cscf;
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "http alloc large header buffer");
+
+    hb = ngx_http_header_in(r);
 
     if (request_line && r->state == 0) {
 
         /* the client fills up the buffer with "\r\n" */
 
-        r->header_in->pos = r->header_in->start;
-        r->header_in->last = r->header_in->start;
+        ngx_safe_buf_set_data(hb, 0, 0);
 
         return NGX_OK;
     }
 
     old = request_line ? r->request_start : r->header_name_start;
 
-    cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
+    cscf = ngx_http_srv_conf(r);
 
-    if (r->state != 0
-        && (size_t) (r->header_in->pos - old)
-                                     >= cscf->large_client_header_buffers.size)
-    {
-        return NGX_DECLINED;
+    pos = hb->pos - hb->start;
+    oldoff = 0;
+
+    if (r->state != 0) {
+        oldoff = ngx_http_buf_off(hb, old);
+
+        if (pos - oldoff >= cscf->large_client_header_buffers.size) {
+            return NGX_DECLINED;
+        }
     }
 
-    hc = r->http_connection;
-
-    if (hc->free) {
-        cl = hc->free;
-        hc->free = cl->next;
-
-        b = cl->buf;
-
-        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                       "http large header free: %p %uz",
-                       b->pos, b->end - b->last);
-
-    } else if (hc->nbusy < cscf->large_client_header_buffers.num) {
-
-        b = ngx_create_temp_buf(r->connection->pool,
-                                cscf->large_client_header_buffers.size);
-        if (b == NULL) {
-            return NGX_ERROR;
-        }
-
-        cl = ngx_alloc_chain_link(r->connection->pool);
-        if (cl == NULL) {
-            return NGX_ERROR;
-        }
-
-        cl->buf = b;
-
-        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                       "http large header alloc: %p %uz",
-                       b->pos, b->end - b->last);
-
-    } else {
-        return NGX_DECLINED;
+    b = ngx_http_large_header_buffer(r, cscf, &rc);
+    if (b == NULL) {
+        return rc;
     }
-
-    cl->next = hc->busy;
-    hc->busy = cl;
-    hc->nbusy++;
 
     if (r->state == 0) {
         /*
@@ -1733,89 +2850,33 @@ ngx_http_alloc_large_header_buffer(ngx_http_request_t *r,
          * to relocate the parser header pointers
          */
 
-        r->header_in = b;
+        ngx_http_set_header_in(r, b);
 
         return NGX_OK;
     }
 
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                   "http large header copy: %uz", r->header_in->pos - old);
+                   "http large header copy: %uz", pos - oldoff);
 
-    if (r->header_in->pos - old > b->end - b->start) {
-        ngx_log_error(NGX_LOG_ALERT, r->connection->log, 0,
+    n = pos - oldoff;
+
+    if (n > (size_t) (b->end - b->start)) {
+        NGX_SAFE_LOG(NGX_LOG_ALERT, r->connection->log, 0,
                       "too large header to copy");
         return NGX_ERROR;
     }
 
+    hb = ngx_http_header_in(r);
+
+    ngx_memcpy(b->start, hb->start + oldoff, n);
+
+    ngx_safe_buf_set_data(b, n, n);
+
     new = b->start;
 
-    ngx_memcpy(new, old, r->header_in->pos - old);
+    ngx_http_set_header_in(r, b);
 
-    b->pos = new + (r->header_in->pos - old);
-    b->last = new + (r->header_in->pos - old);
-
-    if (request_line) {
-        r->request_start = new;
-
-        if (r->request_end) {
-            r->request_end = new + (r->request_end - old);
-        }
-
-        if (r->method_end) {
-            r->method_end = new + (r->method_end - old);
-        }
-
-        if (r->uri_start) {
-            r->uri_start = new + (r->uri_start - old);
-        }
-
-        if (r->uri_end) {
-            r->uri_end = new + (r->uri_end - old);
-        }
-
-        if (r->schema_start) {
-            r->schema_start = new + (r->schema_start - old);
-            if (r->schema_end) {
-                r->schema_end = new + (r->schema_end - old);
-            }
-        }
-
-        if (r->host_start) {
-            r->host_start = new + (r->host_start - old);
-            if (r->host_end) {
-                r->host_end = new + (r->host_end - old);
-            }
-        }
-
-        if (r->uri_ext) {
-            r->uri_ext = new + (r->uri_ext - old);
-        }
-
-        if (r->args_start) {
-            r->args_start = new + (r->args_start - old);
-        }
-
-        if (r->http_protocol.data) {
-            r->http_protocol.data = new + (r->http_protocol.data - old);
-        }
-
-    } else {
-        r->header_name_start = new;
-
-        if (r->header_name_end) {
-            r->header_name_end = new + (r->header_name_end - old);
-        }
-
-        if (r->header_start) {
-            r->header_start = new + (r->header_start - old);
-        }
-
-        if (r->header_end) {
-            r->header_end = new + (r->header_end - old);
-        }
-    }
-
-    r->header_in = b;
+    ngx_http_move_parser_positions(r, request_line, old, new);
 
     return NGX_OK;
 }
@@ -1825,14 +2886,7 @@ static ngx_int_t
 ngx_http_process_header_line(ngx_http_request_t *r, ngx_table_elt_t *h,
     ngx_uint_t offset)
 {
-    ngx_table_elt_t  **ph;
-
-    ph = (ngx_table_elt_t **) ((char *) &r->headers_in + offset);
-
-    while (*ph) { ph = &(*ph)->next; }
-
-    *ph = h;
-    h->next = NULL;
+    ngx_http_headers_in_append(r, h, offset);
 
     return NGX_OK;
 }
@@ -1842,20 +2896,20 @@ static ngx_int_t
 ngx_http_process_unique_header_line(ngx_http_request_t *r, ngx_table_elt_t *h,
     ngx_uint_t offset)
 {
-    ngx_table_elt_t  **ph;
+    ngx_table_elt_t  *prev;
 
-    ph = (ngx_table_elt_t **) ((char *) &r->headers_in + offset);
+    prev = ngx_http_headers_in_field(&r->headers_in, offset);
 
-    if (*ph == NULL) {
-        *ph = h;
-        h->next = NULL;
+    if (prev == NULL) {
+        ngx_http_headers_in_append(r, h, offset);
         return NGX_OK;
     }
 
-    ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+    NGX_SAFE_LOG(NGX_LOG_INFO, r->connection->log, 0,
                   "client sent duplicate header line: \"%V: %V\", "
                   "previous value: \"%V: %V\"",
-                  &h->key, &h->value, &(*ph)->key, &(*ph)->value);
+                  NGX_SAFE_STR(&h->key), NGX_SAFE_STR(&h->value),
+                  NGX_SAFE_STR(&prev->key), NGX_SAFE_STR(&prev->value));
 
     ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
 
@@ -1867,29 +2921,31 @@ static ngx_int_t
 ngx_http_process_host(ngx_http_request_t *r, ngx_table_elt_t *h,
     ngx_uint_t offset)
 {
-    ngx_int_t  rc;
-    ngx_str_t  host;
-    in_port_t  port;
+    ngx_int_t         rc;
+    ngx_str_t         host;
+    in_port_t         port;
+    ngx_table_elt_t  *prev;
 
-    if (r->headers_in.host) {
-        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+    prev = r->headers_in.host;
+
+    if (prev) {
+        NGX_SAFE_LOG(NGX_LOG_INFO, r->connection->log, 0,
                       "client sent duplicate host header: \"%V: %V\", "
                       "previous value: \"%V: %V\"",
-                      &h->key, &h->value, &r->headers_in.host->key,
-                      &r->headers_in.host->value);
+                      NGX_SAFE_STR(&h->key), NGX_SAFE_STR(&h->value),
+                  NGX_SAFE_STR(&prev->key), NGX_SAFE_STR(&prev->value));
         ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
         return NGX_ERROR;
     }
 
-    r->headers_in.host = h;
-    h->next = NULL;
+    ngx_http_headers_in_append(r, h, offset);
 
     host = h->value;
 
     rc = ngx_http_validate_host(&host, &port, r->pool, 0);
 
     if (rc == NGX_DECLINED) {
-        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+        NGX_SAFE_LOG(NGX_LOG_INFO, r->connection->log, 0,
                       "client sent invalid host header");
         ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
         return NGX_ERROR;
@@ -1908,7 +2964,8 @@ ngx_http_process_host(ngx_http_request_t *r, ngx_table_elt_t *h,
         return NGX_ERROR;
     }
 
-    r->headers_in.server = host;
+    /* host is in the header buffer or the request's pool */
+    ngx_safe_str_set(&r->headers_in.server, host.data, host.len);
     r->port = port;
 
     return NGX_OK;
@@ -1923,10 +2980,15 @@ ngx_http_process_connection(ngx_http_request_t *r, ngx_table_elt_t *h,
         return NGX_ERROR;
     }
 
-    if (ngx_strcasestrn(h->value.data, "close", 5 - 1)) {
+    if (ngx_http_find_bytes(h->value.data, h->value.len, 0, "close", 5, 1)
+        >= 0)
+    {
         r->headers_in.connection_type = NGX_HTTP_CONNECTION_CLOSE;
 
-    } else if (ngx_strcasestrn(h->value.data, "keep-alive", 10 - 1)) {
+    } else if (ngx_http_find_bytes(h->value.data, h->value.len, 0,
+                                   "keep-alive", 10, 1)
+               >= 0)
+    {
         r->headers_in.connection_type = NGX_HTTP_CONNECTION_KEEP_ALIVE;
     }
 
@@ -1939,7 +3001,7 @@ ngx_http_process_proxy_connection(ngx_http_request_t *r, ngx_table_elt_t *h,
     ngx_uint_t offset)
 {
     if (r->http_version >= NGX_HTTP_VERSION_20) {
-        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+        NGX_SAFE_LOG(NGX_LOG_INFO, r->connection->log, 0,
                       "client sent \"Proxy-Connection\" header");
         ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
         return NGX_ERROR;
@@ -1953,7 +3015,9 @@ static ngx_int_t
 ngx_http_process_user_agent(ngx_http_request_t *r, ngx_table_elt_t *h,
     ngx_uint_t offset)
 {
-    u_char  *user_agent, *msie;
+    size_t    len;
+    ssize_t   msie;
+    u_char   *user_agent;
 
     if (ngx_http_process_header_line(r, h, offset) != NGX_OK) {
         return NGX_ERROR;
@@ -1962,22 +3026,26 @@ ngx_http_process_user_agent(ngx_http_request_t *r, ngx_table_elt_t *h,
     /* check some widespread browsers while the header is in CPU cache */
 
     user_agent = h->value.data;
+    len = h->value.len;
 
-    msie = ngx_strstrn(user_agent, "MSIE ", 5 - 1);
+    msie = ngx_http_find_bytes(user_agent, len, 0, "MSIE ", 5, 0);
 
-    if (msie && msie + 7 < user_agent + h->value.len) {
+    if (msie >= 0 && (size_t) msie + 7 < len) {
 
         r->headers_in.msie = 1;
 
-        if (msie[6] == '.') {
+        if (user_agent[msie + 6] == '.') {
 
-            switch (msie[5]) {
+            switch (user_agent[msie + 5]) {
             case '4':
             case '5':
                 r->headers_in.msie6 = 1;
                 break;
             case '6':
-                if (ngx_strstrn(msie + 8, "SV1", 3 - 1) == NULL) {
+                if (ngx_http_find_bytes(user_agent, len, msie + 8, "SV1", 3,
+                                        0)
+                    < 0)
+                {
                     r->headers_in.msie6 = 1;
                 }
                 break;
@@ -1992,7 +3060,7 @@ ngx_http_process_user_agent(ngx_http_request_t *r, ngx_table_elt_t *h,
 #endif
     }
 
-    if (ngx_strstrn(user_agent, "Opera", 5 - 1)) {
+    if (ngx_http_find_bytes(user_agent, len, 0, "Opera", 5, 0) >= 0) {
         r->headers_in.opera = 1;
         r->headers_in.msie = 0;
         r->headers_in.msie6 = 0;
@@ -2000,18 +3068,25 @@ ngx_http_process_user_agent(ngx_http_request_t *r, ngx_table_elt_t *h,
 
     if (!r->headers_in.msie && !r->headers_in.opera) {
 
-        if (ngx_strstrn(user_agent, "Gecko/", 6 - 1)) {
+        if (ngx_http_find_bytes(user_agent, len, 0, "Gecko/", 6, 0) >= 0) {
             r->headers_in.gecko = 1;
 
-        } else if (ngx_strstrn(user_agent, "Chrome/", 7 - 1)) {
+        } else if (ngx_http_find_bytes(user_agent, len, 0, "Chrome/", 7, 0)
+                   >= 0)
+        {
             r->headers_in.chrome = 1;
 
-        } else if (ngx_strstrn(user_agent, "Safari/", 7 - 1)
-                   && ngx_strstrn(user_agent, "Mac OS X", 8 - 1))
+        } else if (ngx_http_find_bytes(user_agent, len, 0, "Safari/", 7, 0)
+                   >= 0
+                   && ngx_http_find_bytes(user_agent, len, 0, "Mac OS X", 8,
+                                          0)
+                      >= 0)
         {
             r->headers_in.safari = 1;
 
-        } else if (ngx_strstrn(user_agent, "Konqueror", 9 - 1)) {
+        } else if (ngx_http_find_bytes(user_agent, len, 0, "Konqueror", 9, 0)
+                   >= 0)
+        {
             r->headers_in.konqueror = 1;
         }
     }
@@ -2023,50 +3098,56 @@ ngx_http_process_user_agent(ngx_http_request_t *r, ngx_table_elt_t *h,
 static ngx_int_t
 ngx_http_process_request_header(ngx_http_request_t *r)
 {
-    ngx_http_core_srv_conf_t  *cscf;
+    u_char                     chunked[] = "chunked";
+    ngx_str_t                  server;
+    ngx_table_elt_t           *h;
+    ngx_http_core_srv_conf_t  *_Static cscf;
 
-    if (r->headers_in.server.len == 0
-        && ngx_http_set_virtual_server(r, &r->headers_in.server)
-           == NGX_ERROR)
+    server = r->headers_in.server;
+
+    if (server.len == 0
+        && ngx_http_set_virtual_server(r, &server) == NGX_ERROR)
     {
         return NGX_ERROR;
     }
 
     if (r->headers_in.host == NULL && r->http_version > NGX_HTTP_VERSION_10) {
-        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+        NGX_SAFE_LOG(NGX_LOG_INFO, r->connection->log, 0,
                    "client sent HTTP/1.1 request without \"Host\" header");
         ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
         return NGX_ERROR;
     }
 
-    if (r->headers_in.content_length) {
-        r->headers_in.content_length_n =
-                            ngx_atoof(r->headers_in.content_length->value.data,
-                                      r->headers_in.content_length->value.len);
+    h = r->headers_in.content_length;
+
+    if (h) {
+        r->headers_in.content_length_n = ngx_atoof(h->value.data,
+                                                   h->value.len);
 
         if (r->headers_in.content_length_n == NGX_ERROR) {
-            ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+            NGX_SAFE_LOG(NGX_LOG_INFO, r->connection->log, 0,
                           "client sent invalid \"Content-Length\" header");
             ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
             return NGX_ERROR;
         }
     }
 
-    if (r->headers_in.transfer_encoding) {
+    h = r->headers_in.transfer_encoding;
+
+    if (h) {
         if (r->http_version < NGX_HTTP_VERSION_11) {
-            ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+            NGX_SAFE_LOG(NGX_LOG_INFO, r->connection->log, 0,
                           "client sent HTTP/1.0 request with "
                           "\"Transfer-Encoding\" header");
             ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
             return NGX_ERROR;
         }
 
-        if (r->headers_in.transfer_encoding->value.len == 7
-            && ngx_strncasecmp(r->headers_in.transfer_encoding->value.data,
-                               (u_char *) "chunked", 7) == 0)
+        if (h->value.len == 7
+            && ngx_strncasecmp(h->value.data, chunked, 7) == 0)
         {
             if (r->headers_in.content_length) {
-                ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                NGX_SAFE_LOG(NGX_LOG_INFO, r->connection->log, 0,
                               "client sent \"Content-Length\" and "
                               "\"Transfer-Encoding\" headers "
                               "at the same time");
@@ -2077,34 +3158,35 @@ ngx_http_process_request_header(ngx_http_request_t *r)
             r->headers_in.chunked = 1;
 
         } else {
-            ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+            NGX_SAFE_LOG(NGX_LOG_INFO, r->connection->log, 0,
                           "client sent unknown \"Transfer-Encoding\": \"%V\"",
-                          &r->headers_in.transfer_encoding->value);
+                          NGX_SAFE_STR(&h->value));
             ngx_http_finalize_request(r, NGX_HTTP_NOT_IMPLEMENTED);
             return NGX_ERROR;
         }
     }
 
     if (r->headers_in.connection_type == NGX_HTTP_CONNECTION_KEEP_ALIVE) {
-        if (r->headers_in.keep_alive) {
-            r->headers_in.keep_alive_n =
-                            ngx_atotm(r->headers_in.keep_alive->value.data,
-                                      r->headers_in.keep_alive->value.len);
+        h = r->headers_in.keep_alive;
+
+        if (h) {
+            r->headers_in.keep_alive_n = ngx_atotm(h->value.data,
+                                                   h->value.len);
         }
     }
 
-    cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
+    cscf = ngx_http_srv_conf(r);
 
     if (r->method == NGX_HTTP_CONNECT) {
         if (r->http_version != NGX_HTTP_VERSION_11 || !cscf->allow_connect) {
-            ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+            NGX_SAFE_LOG(NGX_LOG_INFO, r->connection->log, 0,
                           "client sent CONNECT method");
             ngx_http_finalize_request(r, NGX_HTTP_NOT_ALLOWED);
             return NGX_ERROR;
         }
 
         if (r->headers_in.content_length_n > 0 || r->headers_in.chunked) {
-            ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+            NGX_SAFE_LOG(NGX_LOG_INFO, r->connection->log, 0,
                           "client sent CONNECT request with body");
             ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
             return NGX_ERROR;
@@ -2112,7 +3194,7 @@ ngx_http_process_request_header(ngx_http_request_t *r)
     }
 
     if (r->method == NGX_HTTP_TRACE) {
-        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+        NGX_SAFE_LOG(NGX_LOG_INFO, r->connection->log, 0,
                       "client sent TRACE method");
         ngx_http_finalize_request(r, NGX_HTTP_NOT_ALLOWED);
         return NGX_ERROR;
@@ -2138,7 +3220,7 @@ ngx_http_process_request(ngx_http_request_t *r)
         ngx_http_ssl_srv_conf_t  *sscf;
 
         if (c->ssl == NULL) {
-            ngx_log_error(NGX_LOG_INFO, c->log, 0,
+            NGX_SAFE_LOG(NGX_LOG_INFO, c->log, 0,
                           "client sent plain HTTP request to HTTPS port");
             ngx_http_finalize_request(r, NGX_HTTP_TO_HTTPS);
             return;
@@ -2167,7 +3249,7 @@ ngx_http_process_request(ngx_http_request_t *r)
                 cert = SSL_get_peer_certificate(c->ssl->connection);
 
                 if (cert == NULL) {
-                    ngx_log_error(NGX_LOG_INFO, c->log, 0,
+                    NGX_SAFE_LOG(NGX_LOG_INFO, c->log, 0,
                                   "client sent no required SSL certificate");
 
                     ngx_ssl_remove_cached_session(c->ssl->session_ctx,
@@ -2196,7 +3278,7 @@ ngx_http_process_request(ngx_http_request_t *r)
 #endif
 
     if (c->read->timer_set) {
-        ngx_del_timer(c->read);
+        ngx_safe_del_timer(c->read);
     }
 
 #if (NGX_STAT_STUB)
@@ -2206,9 +3288,9 @@ ngx_http_process_request(ngx_http_request_t *r)
     r->stat_writing = 1;
 #endif
 
-    c->read->handler = ngx_http_request_handler;
-    c->write->handler = ngx_http_request_handler;
-    r->read_event_handler = ngx_http_block_reading;
+    ngx_http_set_event_handler(c->read, ngx_http_request_handler);
+    ngx_http_set_event_handler(c->write, ngx_http_request_handler);
+    ngx_http_set_read_handler(r, ngx_http_block_reading);
 
     if (ngx_http_read_early_body(r) != NGX_OK) {
         return;
@@ -2222,12 +3304,12 @@ static ngx_int_t
 ngx_http_read_early_body(ngx_http_request_t *r)
 {
     ngx_int_t                  rc;
-    ngx_http_core_loc_conf_t  *clcf;
-    ngx_http_core_srv_conf_t  *cscf;
+    ngx_http_core_loc_conf_t  *_Static clcf;
+    ngx_http_core_srv_conf_t  *_Static cscf;
 
-    cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
+    cscf = ngx_http_srv_conf(r);
 
-    rc = ngx_http_test_predicates(r, cscf->client_body_early_read);
+    rc = ngx_http_test_early_read(r, cscf);
 
     if (rc == NGX_ERROR) {
         ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
@@ -2243,16 +3325,16 @@ ngx_http_read_early_body(ngx_http_request_t *r)
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "http client request body early read");
 
-    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+    clcf = ngx_http_loc_conf(r);
 
     if (r->headers_in.content_length_n != -1
         && !r->discard_body
         && clcf->client_max_body_size
         && clcf->client_max_body_size < r->headers_in.content_length_n)
     {
-        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+        NGX_SAFE_LOG(NGX_LOG_ERR, r->connection->log, 0,
                       "client intended to send too large body: %O bytes",
-                      r->headers_in.content_length_n);
+                      NGX_SAFE_OFF(r->headers_in.content_length_n));
 
         r->expect_tested = 1;
         (void) ngx_http_discard_request_body(r);
@@ -2260,7 +3342,7 @@ ngx_http_read_early_body(ngx_http_request_t *r)
         return NGX_DONE;
     }
 
-    rc = ngx_http_read_client_request_body(r, ngx_http_handler);
+    rc = ngx_http_read_early_body_then_run(r);
 
     if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
         ngx_http_finalize_request(r, rc);
@@ -2277,7 +3359,7 @@ ngx_int_t
 ngx_http_validate_host(ngx_str_t *host, in_port_t *portp, ngx_pool_t *pool,
     ngx_uint_t alloc)
 {
-    u_char     *h, ch;
+    u_char     *h, *p, ch;
     size_t      i, dot_pos, host_len;
     ngx_int_t   port;
 
@@ -2453,15 +3535,19 @@ ngx_http_validate_host(ngx_str_t *host, in_port_t *portp, ngx_pool_t *pool,
     }
 
     if (alloc) {
-        host->data = ngx_pnalloc(pool, host_len);
-        if (host->data == NULL) {
+        p = ngx_http_pool_pnalloc(pool, host_len);
+        if (p == NULL) {
             return NGX_ERROR;
         }
 
-        ngx_strlow(host->data, h, host_len);
-    }
+        ngx_strlow(p, h, host_len);
 
-    host->len = host_len;
+        /* a block of pool, which the caller passes for host's owner */
+        ngx_safe_str_set(host, p, host_len);
+
+    } else {
+        ngx_safe_str_shrink(host, host_len);
+    }
 
     if (portp) {
         *portp = port;
@@ -2476,12 +3562,8 @@ ngx_http_set_virtual_server(ngx_http_request_t *r, ngx_str_t *host)
 {
     ngx_int_t                  rc;
     ngx_http_connection_t     *hc;
-    ngx_http_core_loc_conf_t  *clcf;
-    ngx_http_core_srv_conf_t  *cscf;
-
-#if (NGX_SUPPRESS_WARN)
-    cscf = NULL;
-#endif
+    ngx_http_core_loc_conf_t  *_Static clcf;
+    ngx_http_core_srv_conf_t  *_Static _Nullable cscf;
 
     hc = r->http_connection;
 
@@ -2507,9 +3589,9 @@ ngx_http_set_virtual_server(ngx_http_request_t *r, ngx_str_t *host)
 
 #endif
 
-    rc = ngx_http_find_virtual_server(r->connection,
-                                      hc->addr_conf->virtual_names,
-                                      host, r, &cscf);
+    cscf = ngx_http_find_virtual_server(r->connection,
+                                        hc->addr_conf->virtual_names,
+                                        host, r, &rc);
 
     if (rc == NGX_ERROR) {
         ngx_http_close_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
@@ -2529,7 +3611,7 @@ ngx_http_set_virtual_server(ngx_http_request_t *r, ngx_str_t *host)
         sscf = ngx_http_get_module_srv_conf(cscf->ctx, ngx_http_ssl_module);
 
         if (sscf->verify) {
-            ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+            NGX_SAFE_LOG(NGX_LOG_INFO, r->connection->log, 0,
                           "client attempted to request the server name "
                           "different from the one that was negotiated");
             ngx_http_finalize_request(r, NGX_HTTP_MISDIRECTED_REQUEST);
@@ -2539,39 +3621,39 @@ ngx_http_set_virtual_server(ngx_http_request_t *r, ngx_str_t *host)
 
 #endif
 
-    if (rc == NGX_DECLINED) {
+    if (rc == NGX_DECLINED || cscf == NULL) {
         return NGX_OK;
     }
 
-    r->srv_conf = cscf->ctx->srv_conf;
-    r->loc_conf = cscf->ctx->loc_conf;
+    ngx_http_set_request_server(r, cscf);
 
-    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+    clcf = ngx_http_loc_conf(r);
 
-    ngx_set_connection_log(r->connection, clcf->error_log);
+    ngx_http_set_connection_log(r->connection, clcf);
 
     return NGX_OK;
 }
 
 
-static ngx_int_t
-ngx_http_find_virtual_server(ngx_connection_t *c,
-    ngx_http_virtual_names_t *virtual_names, ngx_str_t *host,
-    ngx_http_request_t *r, ngx_http_core_srv_conf_t **cscfp)
+/* the server named host, or null with *rc NGX_DECLINED (none) or NGX_ERROR */
+static ngx_http_core_srv_conf_t *_Static _Nullable
+ngx_http_find_virtual_server(const ngx_connection_t *c,
+    ngx_http_virtual_names_t *_Static _Nullable virtual_names,
+    ngx_str_t *host, const ngx_http_request_t *_Nullable r, ngx_int_t *rc)
 {
-    ngx_http_core_srv_conf_t  *cscf;
+    ngx_http_core_srv_conf_t  *_Static _Nullable cscf;
+
+    *rc = NGX_DECLINED;
 
     if (virtual_names == NULL) {
-        return NGX_DECLINED;
+        return NULL;
     }
 
-    cscf = ngx_hash_find_combined(&virtual_names->names,
-                                  ngx_hash_key(host->data, host->len),
-                                  host->data, host->len);
+    cscf = ngx_http_virtual_names_find(virtual_names, host);
 
     if (cscf) {
-        *cscfp = cscf;
-        return NGX_OK;
+        *rc = NGX_OK;
+        return cscf;
     }
 
 #if (NGX_PCRE)
@@ -2600,8 +3682,8 @@ ngx_http_find_virtual_server(ngx_connection_t *c,
                     hc = c->data;
                     hc->ssl_servername_regex = sn[i].regex;
 
-                    *cscfp = sn[i].server;
-                    return NGX_OK;
+                    *rc = NGX_OK;
+                    return sn[i].server;
                 }
 
                 ngx_log_error(NGX_LOG_ALERT, c->log, 0,
@@ -2609,34 +3691,37 @@ ngx_http_find_virtual_server(ngx_connection_t *c,
                               "on \"%V\" using \"%V\"",
                               n, host, &sn[i].regex->name);
 
-                return NGX_ERROR;
+                *rc = NGX_ERROR;
+                return NULL;
             }
 
-            return NGX_DECLINED;
+            return NULL;
         }
 
 #endif /* NGX_HTTP_SSL && defined SSL_CTRL_SET_TLSEXT_HOSTNAME */
 
         for (i = 0; i < virtual_names->nregex; i++) {
 
-            n = ngx_http_regex_exec(r, sn[i].regex, host);
+            n = ngx_http_regex_exec((ngx_http_request_t *) r, sn[i].regex,
+                                    host);
 
             if (n == NGX_DECLINED) {
                 continue;
             }
 
             if (n == NGX_OK) {
-                *cscfp = sn[i].server;
-                return NGX_OK;
+                *rc = NGX_OK;
+                return sn[i].server;
             }
 
-            return NGX_ERROR;
+            *rc = NGX_ERROR;
+            return NULL;
         }
     }
 
 #endif /* NGX_PCRE */
 
-    return NGX_DECLINED;
+    return NULL;
 }
 
 
@@ -2646,10 +3731,10 @@ ngx_http_request_handler(ngx_event_t *ev)
     ngx_connection_t    *c;
     ngx_http_request_t  *r;
 
-    c = ev->data;
-    r = c->data;
+    c = ngx_safe_event_connection(ev);
+    r = ngx_http_conn_request(c);
 
-    ngx_http_set_log_request(c->log, r);
+    ngx_http_log_current_request(c, r);
 
     ngx_log_debug2(NGX_LOG_DEBUG_HTTP, c->log, 0,
                    "http run request: \"%V?%V\"", &r->uri, &r->args);
@@ -2667,20 +3752,25 @@ ngx_http_request_handler(ngx_event_t *ev)
     }
 
     if (ev->write) {
-        r->write_event_handler(r);
+        ngx_safe_http_write_event(r);
 
     } else {
-        r->read_event_handler(r);
+        ngx_safe_http_read_event(r);
     }
 
     ngx_http_run_posted_requests(c);
 }
 
 
+/*
+ * Each posted request is found again from the connection: a handler may have
+ * freed the request that was active (then c->destroyed is set, or c->data is
+ * the next request), so nothing read before the call is used after it.
+ */
 void
 ngx_http_run_posted_requests(ngx_connection_t *c)
 {
-    ngx_http_request_t         *r;
+    ngx_http_request_t         *r, *mr;
     ngx_http_posted_request_t  *pr;
 
     for ( ;; ) {
@@ -2689,51 +3779,69 @@ ngx_http_run_posted_requests(ngx_connection_t *c)
             return;
         }
 
-        r = c->data;
-        pr = r->main->posted_requests;
+        mr = ngx_http_conn_main(c);
+        pr = mr->posted_requests;
 
         if (pr == NULL) {
             return;
         }
 
-        r->main->posted_requests = pr->next;
-
         r = pr->request;
 
-        ngx_http_set_log_request(c->log, r);
+        ngx_http_posted_request_next(mr, pr);
+
+        ngx_http_log_current_request(c, r);
 
         ngx_log_debug2(NGX_LOG_DEBUG_HTTP, c->log, 0,
                        "http posted request: \"%V?%V\"", &r->uri, &r->args);
 
-        r->write_event_handler(r);
+        ngx_safe_http_write_event(r);
     }
 }
 
 
 ngx_int_t
-ngx_http_post_request(ngx_http_request_t *r, ngx_http_posted_request_t *pr)
+ngx_http_post_request(ngx_http_request_t *r,
+    ngx_http_posted_request_t *_Nullable pr)
 {
-    ngx_http_posted_request_t  **p;
+    return ngx_http_post_request_to(r, pr);
+}
 
-    for (p = &r->main->posted_requests; *p; p = &(*p)->next) {
-        if ((*p)->request == r) {
+
+/* pr is the caller's link (in the main request's pool or memory), or null
+   for one of r's pool; only stored */
+static ngx_int_t
+ngx_http_post_request_to(ngx_http_request_t *r,
+    ngx_http_posted_request_t *_Unchecked _Nullable pr)
+{
+    ngx_http_request_t         *mr;
+    ngx_http_posted_request_t  *p, *last, *npr;
+
+    mr = r->main;
+    last = NULL;
+
+    for (p = mr->posted_requests; p; p = p->next) {
+        if (p->request == r) {
             ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                            "http request already posted");
             return NGX_OK;
         }
+
+        last = p;
     }
 
     if (pr == NULL) {
-        pr = ngx_palloc(r->pool, sizeof(ngx_http_posted_request_t));
-        if (pr == NULL) {
+        npr = ngx_http_posted_request_alloc(r);
+        if (npr == NULL) {
             return NGX_ERROR;
         }
+
+        ngx_http_posted_request_link(r, last, npr);
+
+        return NGX_OK;
     }
 
-    pr->request = r;
-    pr->next = NULL;
-
-    *p = pr;
+    ngx_http_posted_request_link(r, last, pr);
 
     return NGX_OK;
 }
@@ -2744,7 +3852,7 @@ ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
 {
     ngx_connection_t          *c;
     ngx_http_request_t        *pr;
-    ngx_http_core_loc_conf_t  *clcf;
+    ngx_http_core_loc_conf_t  *_Static clcf;
 
     c = r->connection;
 
@@ -2763,13 +3871,14 @@ ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
 
     if (rc == NGX_DECLINED) {
         r->content_handler = NULL;
-        r->write_event_handler = ngx_http_core_run_phases;
+        ngx_http_set_write_handler_to(r, ngx_http_run_phases_handler);
         ngx_http_core_run_phases(r);
         return;
     }
 
     if (r != r->main && r->post_subrequest) {
-        rc = r->post_subrequest->handler(r, r->post_subrequest->data, rc);
+        rc = ngx_http_post_subrequest_call(r, rc);
+        c = r->connection;
     }
 
     if (rc == NGX_ERROR
@@ -2797,16 +3906,16 @@ ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
 
         if (r == r->main) {
             if (c->read->timer_set) {
-                ngx_del_timer(c->read);
+                ngx_safe_del_timer(c->read);
             }
 
             if (c->write->timer_set) {
-                ngx_del_timer(c->write);
+                ngx_safe_del_timer(c->write);
             }
         }
 
-        c->read->handler = ngx_http_request_handler;
-        c->write->handler = ngx_http_request_handler;
+        ngx_http_set_event_handler(c->read, ngx_http_request_handler);
+        ngx_http_set_event_handler(c->write, ngx_http_request_handler);
 
         ngx_http_finalize_request(r, ngx_http_special_response_handler(r, rc));
         return;
@@ -2825,11 +3934,16 @@ ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
 
         pr = r->parent;
 
-        if (r == c->data || r->background) {
+        if (pr == NULL) {
+            /* a subrequest always has a parent (ngx_http_subrequest) */
+            ngx_abort();
+        }
+
+        if (ngx_http_conn_is(c, r) || r->background) {
 
             if (!r->logged) {
 
-                clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+                clcf = ngx_http_loc_conf(r);
 
                 if (clcf->log_subrequest) {
                     ngx_http_log_request(r);
@@ -2838,9 +3952,9 @@ ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
                 r->logged = 1;
 
             } else {
-                ngx_log_error(NGX_LOG_ALERT, c->log, 0,
+                NGX_SAFE_LOG(NGX_LOG_ALERT, r->connection->log, 0,
                               "subrequest: \"%V?%V\" logged again",
-                              &r->uri, &r->args);
+                              NGX_SAFE_STR(&r->uri), NGX_SAFE_STR(&r->args));
             }
 
             r->done = 1;
@@ -2852,13 +3966,19 @@ ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
 
             r->main->count--;
 
-            r->write_event_handler = ngx_http_request_empty_handler;
+            ngx_http_set_write_handler_to(r, ngx_http_request_empty_handler);
+
+            pr = r->parent;
+
+            if (pr == NULL) {
+                ngx_abort();
+            }
 
             if (pr->postponed && pr->postponed->request == r) {
                 pr->postponed = pr->postponed->next;
             }
 
-            c->data = pr;
+            ngx_http_conn_set_request(r->connection, pr);
 
         } else {
 
@@ -2866,11 +3986,17 @@ ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
                            "http finalize non-active request: \"%V?%V\"",
                            &r->uri, &r->args);
 
-            r->write_event_handler = ngx_http_request_finalizer;
+            ngx_http_set_write_handler_to(r, ngx_http_request_finalizer);
 
             if (r->waited) {
                 r->done = 1;
             }
+        }
+
+        pr = r->parent;
+
+        if (pr == NULL) {
+            ngx_abort();
         }
 
         if (ngx_http_post_request(pr, NULL) != NGX_OK) {
@@ -2886,6 +4012,8 @@ ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
         return;
     }
 
+    c = r->connection;
+
     if (r->buffered || c->buffered || r->postponed) {
 
         if (ngx_http_set_write_handler(r) != NGX_OK) {
@@ -2895,17 +4023,17 @@ ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
         return;
     }
 
-    if (r != c->data) {
-        ngx_log_error(NGX_LOG_ALERT, c->log, 0,
+    if (!ngx_http_conn_is(c, r)) {
+        NGX_SAFE_LOG(NGX_LOG_ALERT, c->log, 0,
                       "http finalize non-active request: \"%V?%V\"",
-                      &r->uri, &r->args);
+                      NGX_SAFE_STR(&r->uri), NGX_SAFE_STR(&r->args));
         return;
     }
 
     r->done = 1;
 
-    r->read_event_handler = ngx_http_block_reading;
-    r->write_event_handler = ngx_http_request_empty_handler;
+    ngx_http_set_read_handler(r, ngx_http_block_reading);
+    ngx_http_set_write_handler_to(r, ngx_http_request_empty_handler);
 
     if (!r->post_action) {
         r->request_complete = 1;
@@ -2915,13 +4043,15 @@ ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
         return;
     }
 
+    c = r->connection;
+
     if (c->read->timer_set) {
-        ngx_del_timer(c->read);
+        ngx_safe_del_timer(c->read);
     }
 
     if (c->write->timer_set) {
         c->write->delayed = 0;
-        ngx_del_timer(c->write);
+        ngx_safe_del_timer(c->write);
     }
 
     ngx_http_finalize_connection(r);
@@ -2931,9 +4061,9 @@ ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
 static void
 ngx_http_terminate_request(ngx_http_request_t *r, ngx_int_t rc)
 {
+    ngx_connection_t      *c;
     ngx_http_cleanup_t    *cln;
-    ngx_http_request_t    *mr;
-    ngx_http_ephemeral_t  *e;
+    ngx_http_request_t    *mr, *ar;
 
     mr = r->main;
 
@@ -2950,32 +4080,33 @@ ngx_http_terminate_request(ngx_http_request_t *r, ngx_int_t rc)
     mr->cleanup = NULL;
 
     while (cln) {
-        if (cln->handler) {
-            cln->handler(cln->data);
-        }
+        ngx_http_cleanup_call(cln);
 
         cln = cln->next;
     }
+
+    mr = r->main;
 
     ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "http terminate cleanup count:%d blk:%d",
                    mr->count, mr->blocked);
 
-    if (mr->write_event_handler) {
+    if (ngx_safe_http_has_write_event_handler(mr)) {
 
         if (mr->blocked) {
-            r = r->connection->data;
+            c = r->connection;
+            ar = ngx_http_conn_request(c);
 
-            r->connection->error = 1;
-            r->write_event_handler = ngx_http_request_finalizer;
+            ar->connection->error = 1;
+            ngx_http_set_write_handler_to(ar, ngx_http_request_finalizer);
 
             return;
         }
 
-        e = ngx_http_ephemeral(mr);
         mr->posted_requests = NULL;
-        mr->write_event_handler = ngx_http_terminate_handler;
-        (void) ngx_http_post_request(mr, &e->terminal_posted_request);
+        ngx_http_set_write_handler_to(mr, ngx_http_terminate_handler);
+        (void) ngx_http_post_request_to(mr,
+                                        ngx_http_terminal_posted_request(mr));
         return;
     }
 
@@ -2998,7 +4129,9 @@ ngx_http_terminate_handler(ngx_http_request_t *r)
 static void
 ngx_http_finalize_connection(ngx_http_request_t *r)
 {
-    ngx_http_core_loc_conf_t  *clcf;
+    ngx_connection_t          *c;
+    ngx_http_request_t        *mr;
+    ngx_http_core_loc_conf_t  *_Static clcf;
 
 #if (NGX_HTTP_V2)
     if (r->stream) {
@@ -3014,16 +4147,16 @@ ngx_http_finalize_connection(ngx_http_request_t *r)
     }
 #endif
 
-    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+    clcf = ngx_http_loc_conf(r);
 
     if (r->main->count != 1) {
 
         if (r->discard_body) {
-            r->read_event_handler = ngx_http_discarded_request_body_handler;
-            ngx_add_timer(r->connection->read, clcf->lingering_timeout);
+            ngx_http_set_read_handler(r, ngx_http_discarded_body_handler);
+            ngx_safe_add_timer(r->connection->read, clcf->lingering_timeout);
 
             if (r->lingering_time == 0) {
-                r->lingering_time = ngx_time()
+                r->lingering_time = ngx_http_time_now()
                                       + (time_t) (clcf->lingering_time / 1000);
             }
         }
@@ -3032,46 +4165,46 @@ ngx_http_finalize_connection(ngx_http_request_t *r)
         return;
     }
 
-    r = r->main;
+    mr = r->main;
+    c = mr->connection;
 
-    if (r->connection->read->eof) {
-        ngx_http_close_request(r, 0);
+    if (c->read->eof) {
+        ngx_http_close_request(mr, 0);
         return;
     }
 
-    if (r->reading_body) {
-        r->keepalive = 0;
-        r->lingering_close = 1;
+    if (mr->reading_body) {
+        mr->keepalive = 0;
+        mr->lingering_close = 1;
     }
 
-    if (r->keepalive
+    if (mr->keepalive
         && clcf->keepalive_min_timeout > 0)
     {
-        ngx_http_set_keepalive(r);
+        ngx_http_set_keepalive(c);
         return;
     }
 
-    if (!ngx_terminate
-         && !ngx_exiting
-         && r->keepalive
+    if (!ngx_safe_worker_exiting()
+         && mr->keepalive
          && clcf->keepalive_timeout > 0)
     {
-        ngx_http_set_keepalive(r);
+        ngx_http_set_keepalive(c);
         return;
     }
 
     if (clcf->lingering_close == NGX_HTTP_LINGERING_ALWAYS
         || (clcf->lingering_close == NGX_HTTP_LINGERING_ON
-            && (r->lingering_close
-                || r->header_in->pos < r->header_in->last
-                || r->connection->read->ready
-                || r->connection->pipeline)))
+            && (mr->lingering_close
+                || ngx_http_header_in(mr)->pos < ngx_http_header_in(mr)->last
+                || c->read->ready
+                || c->pipeline)))
     {
-        ngx_http_set_lingering_close(r->connection);
+        ngx_http_set_lingering_close(c);
         return;
     }
 
-    ngx_http_close_request(r, 0);
+    ngx_http_close_request(mr, 0);
 }
 
 
@@ -3079,14 +4212,17 @@ static ngx_int_t
 ngx_http_set_write_handler(ngx_http_request_t *r)
 {
     ngx_event_t               *wev;
-    ngx_http_core_loc_conf_t  *clcf;
+    ngx_http_core_loc_conf_t  *_Static clcf;
 
     r->http_state = NGX_HTTP_WRITING_REQUEST_STATE;
 
-    r->read_event_handler = r->discard_body ?
-                                ngx_http_discarded_request_body_handler:
-                                ngx_http_test_reading;
-    r->write_event_handler = ngx_http_writer;
+    if (r->discard_body) {
+        ngx_http_set_read_handler(r, ngx_http_discarded_body_handler);
+
+    } else {
+        ngx_http_set_read_handler(r, ngx_http_test_reading);
+    }
+    ngx_http_set_write_handler_to(r, ngx_http_writer);
 
     wev = r->connection->write;
 
@@ -3094,9 +4230,9 @@ ngx_http_set_write_handler(ngx_http_request_t *r)
         return NGX_OK;
     }
 
-    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+    clcf = ngx_http_loc_conf(r);
     if (!wev->delayed) {
-        ngx_add_timer(wev, clcf->send_timeout);
+        ngx_safe_add_timer(wev, clcf->send_timeout);
     }
 
     if (ngx_handle_write_event(wev, clcf->send_lowat) != NGX_OK) {
@@ -3114,7 +4250,7 @@ ngx_http_writer(ngx_http_request_t *r)
     ngx_int_t                  rc;
     ngx_event_t               *wev;
     ngx_connection_t          *c;
-    ngx_http_core_loc_conf_t  *clcf;
+    ngx_http_core_loc_conf_t  *_Static clcf;
 
     c = r->connection;
     wev = c->write;
@@ -3122,10 +4258,10 @@ ngx_http_writer(ngx_http_request_t *r)
     ngx_log_debug2(NGX_LOG_DEBUG_HTTP, wev->log, 0,
                    "http writer handler: \"%V?%V\"", &r->uri, &r->args);
 
-    clcf = ngx_http_get_module_loc_conf(r->main, ngx_http_core_module);
+    clcf = ngx_http_loc_conf(r->main);
 
     if (wev->timedout) {
-        ngx_log_error(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT,
+        NGX_SAFE_LOG(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT,
                       "client timed out");
         c->timedout = 1;
 
@@ -3138,7 +4274,7 @@ ngx_http_writer(ngx_http_request_t *r)
                        "http writer delayed");
 
         if (!wev->delayed) {
-            ngx_add_timer(wev, clcf->send_timeout);
+            ngx_safe_add_timer(wev, clcf->send_timeout);
         }
 
         if (ngx_handle_write_event(wev, clcf->send_lowat) != NGX_OK) {
@@ -3150,7 +4286,7 @@ ngx_http_writer(ngx_http_request_t *r)
 
     rc = ngx_http_output_filter(r, NULL);
 
-    ngx_log_debug3(NGX_LOG_DEBUG_HTTP, c->log, 0,
+    ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "http writer output filter: %i, \"%V?%V\"",
                    rc, &r->uri, &r->args);
 
@@ -3159,10 +4295,13 @@ ngx_http_writer(ngx_http_request_t *r)
         return;
     }
 
+    c = r->connection;
+    wev = c->write;
+
     if (r->buffered || r->postponed || (r == r->main && c->buffered)) {
 
         if (!wev->delayed) {
-            ngx_add_timer(wev, clcf->send_timeout);
+            ngx_safe_add_timer(wev, clcf->send_timeout);
         }
 
         if (ngx_handle_write_event(wev, clcf->send_lowat) != NGX_OK) {
@@ -3175,7 +4314,7 @@ ngx_http_writer(ngx_http_request_t *r)
     ngx_log_debug2(NGX_LOG_DEBUG_HTTP, wev->log, 0,
                    "http writer done: \"%V?%V\"", &r->uri, &r->args);
 
-    r->write_event_handler = ngx_http_request_empty_handler;
+    ngx_http_set_write_handler_to(r, ngx_http_request_empty_handler);
 
     ngx_http_finalize_request(r, rc);
 }
@@ -3199,10 +4338,12 @@ ngx_http_block_reading(ngx_http_request_t *r)
 
     /* aio does not call this handler */
 
-    if ((ngx_event_flags & NGX_USE_LEVEL_EVENT)
+    if ((ngx_safe_event_flags() & NGX_USE_LEVEL_EVENT)
         && r->connection->read->active)
     {
-        if (ngx_del_event(r->connection->read, NGX_READ_EVENT, 0) != NGX_OK) {
+        if (ngx_safe_del_event(r->connection->read, NGX_READ_EVENT, 0)
+            != NGX_OK)
+        {
             ngx_http_close_request(r, 0);
         }
     }
@@ -3252,7 +4393,7 @@ ngx_http_test_reading(ngx_http_request_t *r)
 
 #if (NGX_HAVE_KQUEUE)
 
-    if (ngx_event_flags & NGX_USE_KQUEUE_EVENT) {
+    if (ngx_safe_event_flags() & NGX_USE_KQUEUE_EVENT) {
 
         if (!rev->pending_eof) {
             return;
@@ -3320,9 +4461,9 @@ ngx_http_test_reading(ngx_http_request_t *r)
 
     /* aio does not call this handler */
 
-    if ((ngx_event_flags & NGX_USE_LEVEL_EVENT) && rev->active) {
+    if ((ngx_safe_event_flags() & NGX_USE_LEVEL_EVENT) && rev->active) {
 
-        if (ngx_del_event(rev, NGX_READ_EVENT, 0) != NGX_OK) {
+        if (ngx_safe_del_event(rev, NGX_READ_EVENT, 0) != NGX_OK) {
             ngx_http_close_request(r, 0);
         }
     }
@@ -3341,101 +4482,92 @@ closed:
     }
 #endif
 
-    ngx_log_error(NGX_LOG_INFO, c->log, err,
+    NGX_SAFE_LOG(NGX_LOG_INFO, c->log, err,
                   "client prematurely closed connection");
 
     ngx_http_finalize_request(r, NGX_HTTP_CLIENT_CLOSED_REQUEST);
 }
 
 
+/*
+ * Takes the connection: the main request (c->data) is freed half way, and
+ * what follows uses only c, its http connection read from c again, and the
+ * configuration.
+ */
 static void
-ngx_http_set_keepalive(ngx_http_request_t *r)
+ngx_http_set_keepalive(ngx_connection_t *c)
 {
     int                        tcp_nodelay;
-    ngx_buf_t                 *b, *f;
-    ngx_chain_t               *cl, *ln;
+    ngx_uint_t                 pipelined;
+    ngx_buf_t                 *b;
     ngx_event_t               *rev, *wev;
-    ngx_connection_t          *c;
+    ngx_http_request_t        *r;
     ngx_http_connection_t     *hc;
-    ngx_http_core_loc_conf_t  *clcf;
+    ngx_http_connection_t     *_Unchecked hcu;
+    ngx_http_core_loc_conf_t  *_Static clcf;
 
-    c = r->connection;
-    rev = c->read;
+    r = ngx_http_conn_request(c);
 
-    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+    if (r != r->main) {
+        /* only the main request keeps a connection alive
+           (ngx_http_finalize_connection) */
+        ngx_abort();
+    }
+
+    clcf = ngx_http_loc_conf(r);
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0, "set http keepalive handler");
 
-    c->log->action = "closing request";
+    ngx_safe_log_set_action(c->log, "closing request");
 
-    hc = r->http_connection;
-    b = r->header_in;
+    b = ngx_http_header_in(r);
 
-    if (b->pos < b->last) {
+    pipelined = b->pos < b->last;
 
-        /* the pipelined request */
+    if (pipelined && b != c->buffer) {
 
-        if (b != c->buffer) {
+        /*
+         * If the large header buffers were allocated while the previous
+         * request processing then we do not use c->buffer for
+         * the pipelined request (see ngx_http_create_request()).
+         *
+         * Now we would move the large header buffers to the free list.
+         */
 
-            /*
-             * If the large header buffers were allocated while the previous
-             * request processing then we do not use c->buffer for
-             * the pipelined request (see ngx_http_create_request()).
-             *
-             * Now we would move the large header buffers to the free list.
-             */
-
-            for (cl = hc->busy; cl; /* void */) {
-                ln = cl;
-                cl = cl->next;
-
-                if (ln->buf == b) {
-                    ngx_free_chain(c->pool, ln);
-                    continue;
-                }
-
-                f = ln->buf;
-                f->pos = f->start;
-                f->last = f->start;
-
-                ln->next = hc->free;
-                hc->free = ln;
-            }
-
-            cl = ngx_alloc_chain_link(c->pool);
-            if (cl == NULL) {
-                ngx_http_close_request(r, 0);
-                return;
-            }
-
-            cl->buf = b;
-            cl->next = NULL;
-
-            hc->busy = cl;
-            hc->nbusy = 1;
+        if (ngx_http_keep_pipelined_buffer(r) != NGX_OK) {
+            ngx_http_close_request(r, 0);
+            return;
         }
     }
 
     /* guard against recursive call from ngx_http_finalize_connection() */
     r->keepalive = 0;
 
+    /* the http connection is a block of c's pool and outlives the request */
+    hcu = r->http_connection;
+
     ngx_http_free_request(r, 0);
 
-    c->data = hc;
+    ngx_http_conn_set_hc(c, hcu);
+
+    rev = c->read;
 
     if (ngx_handle_read_event(rev, 0) != NGX_OK) {
-        ngx_http_close_connection(c);
+        ngx_http_close_connection(ngx_safe_event_connection(rev));
         return;
     }
 
-    wev = c->write;
-    wev->handler = ngx_http_empty_handler;
+    c = ngx_safe_event_connection(rev);
 
-    if (b->pos < b->last) {
+    wev = c->write;
+    ngx_http_set_event_handler(wev, ngx_http_empty_handler);
+
+    if (pipelined) {
 
         ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0, "pipelined request");
 
-        c->log->action = "reading client pipelined request line";
+        ngx_safe_log_set_action(c->log,
+                                "reading client pipelined request line");
 
         r = ngx_http_create_request(c);
         if (r == NULL) {
@@ -3445,18 +4577,20 @@ ngx_http_set_keepalive(ngx_http_request_t *r)
 
         r->pipeline = 1;
 
-        c->data = r;
+        ngx_http_conn_set_request(c, r);
 
         c->sent = 0;
         c->destroyed = 0;
         c->pipeline = 1;
 
+        rev = c->read;
+
         if (rev->timer_set) {
-            ngx_del_timer(rev);
+            ngx_safe_del_timer(rev);
         }
 
-        rev->handler = ngx_http_process_request_line;
-        ngx_post_event(rev, &ngx_posted_events);
+        ngx_http_set_event_handler(rev, ngx_http_process_request_line);
+        ngx_safe_post_event(rev);
         return;
     }
 
@@ -3467,50 +4601,17 @@ ngx_http_set_keepalive(ngx_http_request_t *r)
      * c->pool and are freed too.
      */
 
-    b = c->buffer;
+    ngx_http_buf_release(c, ngx_http_conn_buffer(c));
 
-    if (ngx_pfree(c->pool, b->start) == NGX_OK) {
-
-        /*
-         * the special note for ngx_http_keepalive_handler() that
-         * c->buffer's memory was freed
-         */
-
-        b->pos = NULL;
-
-    } else {
-        b->pos = b->start;
-        b->last = b->start;
-    }
+    hc = ngx_http_conn_hc(c);
 
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0, "hc free: %p",
                    hc->free);
 
-    if (hc->free) {
-        for (cl = hc->free; cl; /* void */) {
-            ln = cl;
-            cl = cl->next;
-            ngx_pfree(c->pool, ln->buf->start);
-            ngx_free_chain(c->pool, ln);
-        }
-
-        hc->free = NULL;
-    }
-
     ngx_log_debug2(NGX_LOG_DEBUG_HTTP, c->log, 0, "hc busy: %p %i",
                    hc->busy, hc->nbusy);
 
-    if (hc->busy) {
-        for (cl = hc->busy; cl; /* void */) {
-            ln = cl;
-            cl = cl->next;
-            ngx_pfree(c->pool, ln->buf->start);
-            ngx_free_chain(c->pool, ln);
-        }
-
-        hc->busy = NULL;
-        hc->nbusy = 0;
-    }
+    ngx_http_free_large_buffers(c, hc);
 
 #if (NGX_HTTP_SSL)
     if (c->ssl) {
@@ -3518,26 +4619,30 @@ ngx_http_set_keepalive(ngx_http_request_t *r)
     }
 #endif
 
-    rev->handler = ngx_http_keepalive_handler;
+    rev = c->read;
+    wev = c->write;
 
-    if (wev->active && (ngx_event_flags & NGX_USE_LEVEL_EVENT)) {
-        if (ngx_del_event(wev, NGX_WRITE_EVENT, 0) != NGX_OK) {
+    ngx_http_set_event_handler(rev, ngx_http_keepalive_handler);
+
+    if (wev->active && (ngx_safe_event_flags() & NGX_USE_LEVEL_EVENT)) {
+        if (ngx_safe_del_event(wev, NGX_WRITE_EVENT, 0) != NGX_OK) {
             ngx_http_close_connection(c);
             return;
         }
     }
 
-    c->log->action = "keepalive";
+    ngx_safe_log_set_action(c->log, "keepalive");
 
     if (c->tcp_nopush == NGX_TCP_NOPUSH_SET) {
         if (ngx_tcp_push(c->fd) == -1) {
-            ngx_connection_error(c, ngx_socket_errno, ngx_tcp_push_n " failed");
+            ngx_safe_connection_error(c, ngx_socket_errno,
+                                      ngx_tcp_push_n " failed");
             ngx_http_close_connection(c);
             return;
         }
 
         c->tcp_nopush = NGX_TCP_NOPUSH_UNSET;
-        tcp_nodelay = ngx_tcp_nodelay_and_tcp_nopush ? 1 : 0;
+        tcp_nodelay = ngx_http_tcp_nodelay_and_tcp_nopush() ? 1 : 0;
 
     } else {
         tcp_nodelay = 1;
@@ -3558,6 +4663,8 @@ ngx_http_set_keepalive(ngx_http_request_t *r)
         ngx_reusable_connection(c, 1);
     }
 
+    hc = ngx_http_conn_hc(c);
+
     if (clcf->keepalive_min_timeout > 0
         && clcf->keepalive_timeout > clcf->keepalive_min_timeout)
     {
@@ -3568,10 +4675,12 @@ ngx_http_set_keepalive(ngx_http_request_t *r)
         hc->keepalive_timeout = 0;
     }
 
-    ngx_add_timer(rev, clcf->keepalive_timeout - hc->keepalive_timeout);
+    rev = c->read;
+
+    ngx_safe_add_timer(rev, clcf->keepalive_timeout - hc->keepalive_timeout);
 
     if (rev->ready) {
-        ngx_post_event(rev, &ngx_posted_events);
+        ngx_safe_post_event(rev);
     }
 }
 
@@ -3579,28 +4688,33 @@ ngx_http_set_keepalive(ngx_http_request_t *r)
 static void
 ngx_http_keepalive_handler(ngx_event_t *rev)
 {
-    size_t                  size;
-    ssize_t                 n;
-    ngx_buf_t              *b;
-    ngx_connection_t       *c;
-    ngx_http_connection_t  *hc;
+    ssize_t                    n;
+    ngx_msec_t                 timer;
+    ngx_buf_t                 *b;
+    ngx_connection_t          *c;
+    ngx_http_request_t        *r;
+    ngx_http_connection_t     *hc;
+    ngx_http_core_srv_conf_t  *_Static cscf;
 
-    c = rev->data;
-    hc = c->data;
+    c = ngx_safe_event_connection(rev);
+    hc = ngx_http_conn_hc(c);
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0, "http keepalive handler");
 
-    if (!ngx_terminate
-         && !ngx_exiting
+    if (!ngx_safe_worker_exiting()
          && rev->timedout
          && hc->keepalive_timeout > 0)
     {
         c->idle = 1;
         ngx_reusable_connection(c, 1);
 
-        ngx_add_timer(rev, hc->keepalive_timeout);
+        hc = ngx_http_conn_hc(c);
 
+        timer = hc->keepalive_timeout;
         hc->keepalive_timeout = 0;
+
+        ngx_safe_add_timer(rev, timer);
+
         rev->timedout = 0;
         return;
     }
@@ -3612,12 +4726,12 @@ ngx_http_keepalive_handler(ngx_event_t *rev)
 
 #if (NGX_HAVE_KQUEUE)
 
-    if (ngx_event_flags & NGX_USE_KQUEUE_EVENT) {
+    if (ngx_safe_event_flags() & NGX_USE_KQUEUE_EVENT) {
         if (rev->pending_eof) {
-            c->log->handler = NULL;
-            ngx_log_error(NGX_LOG_INFO, c->log, rev->kq_errno,
+            ngx_safe_log_set_handler(c->log, NULL);
+            NGX_SAFE_LOG(NGX_LOG_INFO, c->log, rev->kq_errno,
                           "kevent() reported that client %V closed "
-                          "keepalive connection", &c->addr_text);
+                          "keepalive connection", NGX_SAFE_STR(&c->addr_text));
 #if (NGX_HTTP_SSL)
             if (c->ssl) {
                 c->ssl->no_send_shutdown = 1;
@@ -3630,26 +4744,23 @@ ngx_http_keepalive_handler(ngx_event_t *rev)
 
 #endif
 
-    b = c->buffer;
-    size = b->end - b->start;
+    b = ngx_http_conn_buffer(c);
 
-    if (b->pos == NULL) {
+    if (b->start == NULL) {
 
         /*
-         * The c->buffer's memory was freed by ngx_http_set_keepalive().
-         * However, the c->buffer->start and c->buffer->end were not changed
-         * to keep the buffer size.
+         * The c->buffer's memory was freed by ngx_http_set_keepalive()
+         * (ngx_http_buf_release); it is made again with the size it had.
          */
 
-        b->pos = ngx_palloc(c->pool, size);
-        if (b->pos == NULL) {
+        cscf = ngx_http_ctx_srv_conf(hc->conf_ctx);
+
+        if (ngx_http_buf_alloc(c, b, cscf->client_header_buffer_size)
+            != NGX_OK)
+        {
             ngx_http_close_connection(c);
             return;
         }
-
-        b->start = b->pos;
-        b->last = b->pos;
-        b->end = b->pos + size;
     }
 
     /*
@@ -3660,28 +4771,24 @@ ngx_http_keepalive_handler(ngx_event_t *rev)
     c->log_error = NGX_ERROR_IGNORE_ECONNRESET;
     ngx_set_socket_errno(0);
 
-    n = c->recv(c, b->last, size);
+    n = ngx_safe_connection_recv(c, ngx_http_buf_free_space(b),
+                                 b->end - b->last);
     c->log_error = NGX_ERROR_INFO;
 
     if (n == NGX_AGAIN) {
         if (ngx_handle_read_event(rev, 0) != NGX_OK) {
-            ngx_http_close_connection(c);
+            ngx_http_close_connection(ngx_safe_event_connection(rev));
             return;
         }
+
+        c = ngx_safe_event_connection(rev);
 
         /*
          * Like ngx_http_set_keepalive() we are trying to not hold
          * c->buffer's memory for a keepalive connection.
          */
 
-        if (ngx_pfree(c->pool, b->start) == NGX_OK) {
-
-            /*
-             * the special note that c->buffer's memory was freed
-             */
-
-            b->pos = NULL;
-        }
+        ngx_http_buf_release(c, ngx_http_conn_buffer(c));
 
         return;
     }
@@ -3691,35 +4798,39 @@ ngx_http_keepalive_handler(ngx_event_t *rev)
         return;
     }
 
-    c->log->handler = NULL;
+    ngx_safe_log_set_handler(c->log, NULL);
 
     if (n == 0) {
-        ngx_log_error(NGX_LOG_INFO, c->log, ngx_socket_errno,
-                      "client %V closed keepalive connection", &c->addr_text);
+        NGX_SAFE_LOG(NGX_LOG_INFO, c->log, ngx_socket_errno,
+                      "client %V closed keepalive connection", NGX_SAFE_STR(&c->addr_text));
         ngx_http_close_connection(c);
         return;
     }
 
-    b->last += n;
+    b = ngx_http_conn_buffer(c);
 
-    c->log->handler = ngx_http_log_error;
-    c->log->action = "reading client request line";
+    ngx_safe_buf_set_data(b, b->pos - b->start, b->last - b->start + n);
+
+    ngx_safe_log_set_handler(c->log, ngx_http_log_error);
+    ngx_safe_log_set_action(c->log, "reading client request line");
 
     c->idle = 0;
     ngx_reusable_connection(c, 0);
 
-    c->data = ngx_http_create_request(c);
-    if (c->data == NULL) {
+    r = ngx_http_create_request(c);
+    if (r == NULL) {
         ngx_http_close_connection(c);
         return;
     }
 
+    ngx_http_conn_set_request(c, r);
+
     c->sent = 0;
     c->destroyed = 0;
 
-    ngx_del_timer(rev);
+    ngx_safe_del_timer(rev);
 
-    rev->handler = ngx_http_process_request_line;
+    ngx_http_set_event_handler(rev, ngx_http_process_request_line);
     ngx_http_process_request_line(rev);
 }
 
@@ -3729,14 +4840,15 @@ ngx_http_set_lingering_close(ngx_connection_t *c)
 {
     ngx_event_t               *rev, *wev;
     ngx_http_request_t        *r;
-    ngx_http_core_loc_conf_t  *clcf;
+    ngx_http_core_loc_conf_t  *_Static clcf;
 
-    r = c->data;
+    r = ngx_http_conn_request(c);
 
-    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+    clcf = ngx_http_loc_conf(r);
 
     if (r->lingering_time == 0) {
-        r->lingering_time = ngx_time() + (time_t) (clcf->lingering_time / 1000);
+        r->lingering_time = ngx_http_time_now()
+                            + (time_t) (clcf->lingering_time / 1000);
     }
 
 #if (NGX_HTTP_SSL)
@@ -3760,34 +4872,43 @@ ngx_http_set_lingering_close(ngx_connection_t *c)
 #endif
 
     rev = c->read;
-    rev->handler = ngx_http_lingering_close_handler;
+    ngx_http_set_event_handler(rev, ngx_http_lingering_close_handler);
 
     if (ngx_handle_read_event(rev, 0) != NGX_OK) {
-        ngx_http_close_request(r, 0);
+        c = ngx_safe_event_connection(rev);
+        ngx_http_close_request(ngx_http_conn_request(c), 0);
         return;
     }
 
-    wev = c->write;
-    wev->handler = ngx_http_empty_handler;
+    /* an event call may change what c owns: c and r are found again */
+    c = ngx_safe_event_connection(rev);
 
-    if (wev->active && (ngx_event_flags & NGX_USE_LEVEL_EVENT)) {
-        if (ngx_del_event(wev, NGX_WRITE_EVENT, 0) != NGX_OK) {
-            ngx_http_close_request(r, 0);
+    wev = c->write;
+    ngx_http_set_event_handler(wev, ngx_http_empty_handler);
+
+    if (wev->active && (ngx_safe_event_flags() & NGX_USE_LEVEL_EVENT)) {
+        if (ngx_safe_del_event(wev, NGX_WRITE_EVENT, 0) != NGX_OK) {
+            c = ngx_safe_event_connection(wev);
+            ngx_http_close_request(ngx_http_conn_request(c), 0);
             return;
         }
     }
 
+    c = ngx_safe_event_connection(wev);
+
     if (ngx_shutdown_socket(c->fd, NGX_WRITE_SHUTDOWN) == -1) {
-        ngx_connection_error(c, ngx_socket_errno,
-                             ngx_shutdown_socket_n " failed");
-        ngx_http_close_request(r, 0);
+        ngx_safe_connection_error(c, ngx_socket_errno,
+                                  ngx_shutdown_socket_n " failed");
+        ngx_http_close_request(ngx_http_conn_request(c), 0);
         return;
     }
 
     c->close = 0;
     ngx_reusable_connection(c, 1);
 
-    ngx_add_timer(rev, clcf->lingering_timeout);
+    rev = c->read;
+
+    ngx_safe_add_timer(rev, clcf->lingering_timeout);
 
     if (rev->ready) {
         ngx_http_lingering_close_handler(rev);
@@ -3802,11 +4923,11 @@ ngx_http_lingering_close_handler(ngx_event_t *rev)
     ngx_msec_t                 timer;
     ngx_connection_t          *c;
     ngx_http_request_t        *r;
-    ngx_http_core_loc_conf_t  *clcf;
+    ngx_http_core_loc_conf_t  *_Static clcf;
     u_char                     buffer[NGX_HTTP_LINGERING_BUFFER_SIZE];
 
-    c = rev->data;
-    r = c->data;
+    c = ngx_safe_event_connection(rev);
+    r = ngx_http_conn_request(c);
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0,
                    "http lingering close handler");
@@ -3816,14 +4937,15 @@ ngx_http_lingering_close_handler(ngx_event_t *rev)
         return;
     }
 
-    timer = (ngx_msec_t) r->lingering_time - (ngx_msec_t) ngx_time();
+    timer = (ngx_msec_t) r->lingering_time - (ngx_msec_t) ngx_http_time_now();
     if ((ngx_msec_int_t) timer <= 0) {
         ngx_http_close_request(r, 0);
         return;
     }
 
     do {
-        n = c->recv(c, buffer, NGX_HTTP_LINGERING_BUFFER_SIZE);
+        n = ngx_safe_connection_recv(c, buffer,
+                                     NGX_HTTP_LINGERING_BUFFER_SIZE);
 
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0, "lingering read: %z", n);
 
@@ -3839,11 +4961,15 @@ ngx_http_lingering_close_handler(ngx_event_t *rev)
     } while (rev->ready);
 
     if (ngx_handle_read_event(rev, 0) != NGX_OK) {
-        ngx_http_close_request(r, 0);
+        c = ngx_safe_event_connection(rev);
+        ngx_http_close_request(ngx_http_conn_request(c), 0);
         return;
     }
 
-    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+    c = ngx_safe_event_connection(rev);
+    r = ngx_http_conn_request(c);
+
+    clcf = ngx_http_loc_conf(r);
 
     timer *= 1000;
 
@@ -3851,7 +4977,7 @@ ngx_http_lingering_close_handler(ngx_event_t *rev)
         timer = clcf->lingering_timeout;
     }
 
-    ngx_add_timer(rev, timer);
+    ngx_safe_add_timer(rev, timer);
 }
 
 
@@ -3877,10 +5003,12 @@ ngx_http_request_empty_handler(ngx_http_request_t *r)
 ngx_int_t
 ngx_http_send_special(ngx_http_request_t *r, ngx_uint_t flags)
 {
+    ngx_int_t     rc;
     ngx_buf_t    *b;
-    ngx_chain_t   out;
+    ngx_chain_t  *out;
+    ngx_chain_t  *_Unchecked outu;
 
-    b = ngx_calloc_buf(r->pool);
+    b = ngx_pcalloc(r->pool, sizeof(ngx_buf_t));
     if (b == NULL) {
         return NGX_ERROR;
     }
@@ -3900,21 +5028,41 @@ ngx_http_send_special(ngx_http_request_t *r, ngx_uint_t flags)
         b->flush = 1;
     }
 
-    out.buf = b;
-    out.next = NULL;
+    /*
+     * nginx passes a chain link on its stack; a link holds pool pointers, so
+     * here it is one of r's pool, given back once the filters return (they
+     * keep no link they are passed, as they could not keep a stack one)
+     */
 
-    return ngx_http_output_filter(r, &out);
+    out = ngx_alloc_chain_link(r->pool);
+    if (out == NULL) {
+        return NGX_ERROR;
+    }
+
+    out->buf = b;
+    out->next = NULL;
+
+    outu = out;
+
+    rc = ngx_http_output_chain(r, outu);
+
+    ngx_http_free_chain_link(r, outu);
+
+    return rc;
 }
 
 
 static ngx_int_t
 ngx_http_post_action(ngx_http_request_t *r)
 {
-    ngx_http_core_loc_conf_t  *clcf;
+    ngx_str_t                  action;
+    ngx_http_core_loc_conf_t  *_Static clcf;
 
-    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+    clcf = ngx_http_loc_conf(r);
 
-    if (clcf->post_action.data == NULL) {
+    action = clcf->post_action;
+
+    if (action.data == NULL) {
         return NGX_DECLINED;
     }
 
@@ -3923,7 +5071,7 @@ ngx_http_post_action(ngx_http_request_t *r)
     }
 
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                   "post action: \"%V\"", &clcf->post_action);
+                   "post action: \"%V\"", &action);
 
     r->main->count--;
 
@@ -3931,32 +5079,54 @@ ngx_http_post_action(ngx_http_request_t *r)
     r->header_only = 1;
     r->post_action = 1;
 
-    r->read_event_handler = ngx_http_block_reading;
+    ngx_http_set_read_handler(r, ngx_http_block_reading);
 
-    if (clcf->post_action.data[0] == '/') {
-        ngx_http_internal_redirect(r, &clcf->post_action, NULL);
+    if (action.len && action.data[0] == '/') {
+        ngx_http_internal_redirect(r, &action, NULL);
 
     } else {
-        ngx_http_named_location(r, &clcf->post_action);
+        ngx_http_named_location(r, &action);
     }
 
     return NGX_OK;
 }
 
 
+/*
+ * r's connection decides which main request is closed: c->data is the
+ * active request, a request of r's main request (a subrequest made active,
+ * or the main request itself). r->main must be that one; a stale r whose
+ * main is not c's aborts instead of closing another request.
+ */
 void
 ngx_http_close_request(ngx_http_request_t *r, ngx_int_t rc)
 {
     ngx_connection_t  *c;
 
-    r = r->main;
     c = r->connection;
+
+    if (r->main != ngx_http_conn_main(c)) {
+        NGX_SAFE_LOG(NGX_LOG_ALERT, c->log, 0,
+                      "http close of a request not on its connection");
+        ngx_abort();
+    }
+
+    ngx_http_close_main_request(c, rc);
+}
+
+
+static void
+ngx_http_close_main_request(ngx_connection_t *c, ngx_int_t rc)
+{
+    ngx_http_request_t  *r;
+
+    r = ngx_http_conn_main(c);
 
     ngx_log_debug2(NGX_LOG_DEBUG_HTTP, c->log, 0,
                    "http request count:%d blk:%d", r->count, r->blocked);
 
     if (r->count == 0) {
-        ngx_log_error(NGX_LOG_ALERT, c->log, 0, "http request count is zero");
+        NGX_SAFE_LOG(NGX_LOG_ALERT, c->log, 0, "http request count is zero");
     }
 
     r->count--;
@@ -3981,18 +5151,16 @@ void
 ngx_http_free_request(ngx_http_request_t *r, ngx_int_t rc)
 {
     ngx_log_t                 *log;
-    ngx_pool_t                *pool;
-    struct linger              linger;
     ngx_http_cleanup_t        *cln;
     ngx_http_log_ctx_t        *ctx;
-    ngx_http_core_loc_conf_t  *clcf;
+    ngx_http_core_loc_conf_t  *_Static clcf;
 
     log = r->connection->log;
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, log, 0, "http close request");
 
-    if (r->pool == NULL) {
-        ngx_log_error(NGX_LOG_ALERT, log, 0, "http request already closed");
+    if (ngx_http_request_freed(r)) {
+        NGX_SAFE_LOG(NGX_LOG_ALERT, log, 0, "http request already closed");
         return;
     }
 
@@ -4000,9 +5168,7 @@ ngx_http_free_request(ngx_http_request_t *r, ngx_int_t rc)
     r->cleanup = NULL;
 
     while (cln) {
-        if (cln->handler) {
-            cln->handler(cln->data);
-        }
+        ngx_http_cleanup_call(cln);
 
         cln = cln->next;
     }
@@ -4024,12 +5190,14 @@ ngx_http_free_request(ngx_http_request_t *r, ngx_int_t rc)
     }
 
     if (!r->logged) {
-        log->action = "logging request";
+        ngx_safe_log_set_action(r->connection->log, "logging request");
 
         ngx_http_log_request(r);
     }
 
-    log->action = "closing request";
+    log = r->connection->log;
+
+    ngx_safe_log_set_action(log, "closing request");
 
     if (r->connection->timedout
 #if (NGX_HTTP_V3)
@@ -4037,26 +5205,18 @@ ngx_http_free_request(ngx_http_request_t *r, ngx_int_t rc)
 #endif
        )
     {
-        clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+        clcf = ngx_http_loc_conf(r);
 
         if (clcf->reset_timedout_connection) {
-            linger.l_onoff = 1;
-            linger.l_linger = 0;
-
-            if (setsockopt(r->connection->fd, SOL_SOCKET, SO_LINGER,
-                           (const void *) &linger, sizeof(struct linger)) == -1)
-            {
-                ngx_log_error(NGX_LOG_ALERT, log, ngx_socket_errno,
-                              "setsockopt(SO_LINGER) failed");
-            }
+            ngx_http_reset_on_close(r->connection, log);
         }
     }
 
     /* the various request strings were allocated from r->pool */
-    ctx = log->data;
+    ctx = ngx_http_log_ctx(log);
     ctx->request = NULL;
 
-    r->request_line.len = 0;
+    ngx_safe_str_shrink(&r->request_line, 0);
 
     r->connection->destroyed = 1;
 
@@ -4065,10 +5225,7 @@ ngx_http_free_request(ngx_http_request_t *r, ngx_int_t rc)
      * of request since the request object is allocated from its own pool.
      */
 
-    pool = r->pool;
-    r->pool = NULL;
-
-    ngx_destroy_pool(pool);
+    ngx_http_request_pool_free(r);
 }
 
 
@@ -4076,16 +5233,14 @@ static void
 ngx_http_log_request(ngx_http_request_t *r)
 {
     ngx_uint_t                  i, n;
-    ngx_http_handler_pt        *log_handler;
-    ngx_http_core_main_conf_t  *cmcf;
+    ngx_http_core_main_conf_t  *_Static cmcf;
 
-    cmcf = ngx_http_get_module_main_conf(r, ngx_http_core_module);
+    cmcf = ngx_http_main_conf(r);
 
-    log_handler = cmcf->phases[NGX_HTTP_LOG_PHASE].handlers.elts;
     n = cmcf->phases[NGX_HTTP_LOG_PHASE].handlers.nelts;
 
     for (i = 0; i < n; i++) {
-        log_handler[i](r);
+        ngx_http_log_phase_call(cmcf, i, r);
     }
 }
 
@@ -4093,7 +5248,7 @@ ngx_http_log_request(ngx_http_request_t *r)
 void
 ngx_http_close_connection(ngx_connection_t *c)
 {
-    ngx_pool_t  *pool;
+    ngx_pool_t  *_Owned _Nullable pool;
 
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
                    "close http connection: %d", c->fd);
@@ -4121,115 +5276,187 @@ ngx_http_close_connection(ngx_connection_t *c)
 
     c->destroyed = 1;
 
-    pool = c->pool;
+    pool = _Take(c->pool);
 
     ngx_close_connection(c);
 
-    ngx_destroy_pool(pool);
+    if (pool) {
+        ngx_destroy_pool(pool);
+    }
 }
 
 
-static u_char *
-ngx_http_log_error(ngx_log_t *log, u_char *buf, size_t len)
+/* what the log handlers write after the message: " while <action>",
+   ", client: <addr>", then the request's part or the server; its length */
+static size_t
+ngx_http_log_error_text(ngx_log_t *log, u_char *__counted_by(len) buf,
+    size_t len)
 {
-    u_char              *p;
-    ngx_http_request_t  *r;
-    ngx_http_log_ctx_t  *ctx;
+    size_t                n, off;
+    ngx_connection_t     *c;
+    ngx_http_log_ctx_t   *ctx;
+    const char           *__null_terminated _Nullable action;
 
-    if (log->action) {
-        p = ngx_snprintf(buf, len, " while %s", log->action);
-        len -= p - buf;
-        buf = p;
+    off = 0;
+
+    action = ngx_safe_log_action(log);
+
+    if (action) {
+        NGX_SAFE_SNPRINTF(&n, buf, len, " while %s", NGX_SAFE_CSTR(action));
+        off += n;
     }
 
-    ctx = log->data;
+    ctx = ngx_http_log_ctx(log);
+    c = ngx_http_log_ctx_connection(ctx);
 
-    p = ngx_snprintf(buf, len, ", client: %V", &ctx->connection->addr_text);
-    len -= p - buf;
+    NGX_SAFE_SNPRINTF(&n, buf + off, len - off, ", client: %V",
+                      NGX_SAFE_STR(&c->addr_text));
+    off += n;
+
+    return off;
+}
+
+
+/*
+ * nginx's log handler type passes buf as a plain pointer to its len bytes,
+ * and takes back the end of what was written. The request's part is written
+ * by its log_handler (ngx_http_log_error_handler for HTTP/1), a function
+ * pointer of the request, with the log ctx's back pointers.
+ */
+__unsafe static u_char *
+ngx_http_log_error(ngx_log_t *log, u_char *buf, size_t len)
+{
+    size_t                off, n;
+    u_char               *__bidi_indexable p;
+    ngx_http_request_t   *r;
+    ngx_http_log_ctx_t   *ctx;
+
+    p = __unsafe_forge_bidi_indexable(u_char *, buf, len);
+
+    off = ngx_http_log_error_text(log, p, len);
+
+    ctx = __unsafe_forge_single(ngx_http_log_ctx_t *, log->data);
 
     r = ctx->request;
 
     if (r) {
-        return r->log_handler(r, ctx->current_request, p, len);
-
-    } else {
-        p = ngx_snprintf(p, len, ", server: %V",
-                         &ctx->connection->listening->addr_text);
+        return r->log_handler(r, ctx->current_request,
+                              __unsafe_forge_single(u_char *, p + off),
+                              len - off);
     }
 
-    return p;
+    NGX_SAFE_SNPRINTF(&n, p + off, len - off, ", server: %V",
+                      NGX_SAFE_STR(&ctx->connection->listening->addr_text));
+
+    return __unsafe_forge_single(u_char *, p + off + n);
 }
 
 
-static u_char *
-ngx_http_log_error_handler(ngx_http_request_t *r, ngx_http_request_t *sr,
-    u_char *buf, size_t len)
+/*
+ * ", upstream: ..." for a request with an upstream peer. The upstream
+ * struct is nginx's, not restated (its peer name is the balancer's).
+ */
+__unsafe static size_t
+ngx_http_log_upstream_text(ngx_http_request_t *sr,
+    u_char *__counted_by(len) buf, size_t len)
 {
-    char                      *uri_separator;
-    u_char                    *p;
-    ngx_http_upstream_t       *u;
-    ngx_http_core_srv_conf_t  *cscf;
+    size_t                n;
+    const char          *__null_terminated uri_separator;
+    ngx_http_upstream_t  *u;
 
-    cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
+    u = sr->upstream;
 
-    p = ngx_snprintf(buf, len, ", server: %V", &cscf->server_name);
-    len -= p - buf;
-    buf = p;
+    if (u == NULL || u->peer.name == NULL) {
+        return 0;
+    }
 
-    if (r->request_line.data == NULL && r->request_start) {
-        for (p = r->request_start; p < r->header_in->last; p++) {
-            if (*p == CR || *p == LF) {
+    uri_separator = "";
+
+#if (NGX_HAVE_UNIX_DOMAIN)
+    if (u->peer.sockaddr && u->peer.sockaddr->sa_family == AF_UNIX) {
+        uri_separator = ":";
+    }
+#endif
+
+    NGX_SAFE_SNPRINTF(&n, buf, len, ", upstream: \"%V%V%s%V\"",
+                      NGX_SAFE_STR(&u->schema), NGX_SAFE_STR(u->peer.name),
+                      NGX_SAFE_CSTR(uri_separator), NGX_SAFE_STR(&u->uri));
+
+    return n;
+}
+
+
+/* the request's part of a log line; its length */
+static size_t
+ngx_http_log_request_text(ngx_http_request_t *r, ngx_http_request_t *sr,
+    u_char *__counted_by(len) buf, size_t len)
+{
+    size_t                     n, off, i, s, last;
+    ngx_buf_t                 *b;
+    ngx_http_core_srv_conf_t  *_Static cscf;
+
+    off = 0;
+
+    cscf = ngx_http_srv_conf(r);
+
+    NGX_SAFE_SNPRINTF(&n, buf, len, ", server: %V",
+                      NGX_SAFE_STR(&cscf->server_name));
+    off += n;
+
+    if (r->request_line.data == NULL && r->request_start && r->header_in) {
+        b = ngx_http_header_in(r);
+
+        s = ngx_http_buf_off(b, r->request_start);
+        last = b->last - b->start;
+
+        for (i = s; i < last; i++) {
+            if (b->start[i] == CR || b->start[i] == LF) {
                 break;
             }
         }
 
-        r->request_line.len = p - r->request_start;
-        r->request_line.data = r->request_start;
+        ngx_http_buf_str(&r->request_line, b, s, i);
     }
 
     if (r->request_line.len) {
-        p = ngx_snprintf(buf, len, ", request: \"%V\"", &r->request_line);
-        len -= p - buf;
-        buf = p;
+        NGX_SAFE_SNPRINTF(&n, buf + off, len - off, ", request: \"%V\"",
+                          NGX_SAFE_STR(&r->request_line));
+        off += n;
     }
 
     if (r != sr) {
-        p = ngx_snprintf(buf, len, ", subrequest: \"%V\"", &sr->uri);
-        len -= p - buf;
-        buf = p;
+        NGX_SAFE_SNPRINTF(&n, buf + off, len - off, ", subrequest: \"%V\"",
+                          NGX_SAFE_STR(&sr->uri));
+        off += n;
     }
 
-    u = sr->upstream;
-
-    if (u && u->peer.name) {
-
-        uri_separator = "";
-
-#if (NGX_HAVE_UNIX_DOMAIN)
-        if (u->peer.sockaddr && u->peer.sockaddr->sa_family == AF_UNIX) {
-            uri_separator = ":";
-        }
-#endif
-
-        p = ngx_snprintf(buf, len, ", upstream: \"%V%V%s%V\"",
-                         &u->schema, u->peer.name,
-                         uri_separator, &u->uri);
-        len -= p - buf;
-        buf = p;
-    }
+    off += ngx_http_log_upstream_text(sr, buf + off, len - off);
 
     if (r->headers_in.host) {
-        p = ngx_snprintf(buf, len, ", host: \"%V\"",
-                         &r->headers_in.host->value);
-        len -= p - buf;
-        buf = p;
+        NGX_SAFE_SNPRINTF(&n, buf + off, len - off, ", host: \"%V\"",
+                          NGX_SAFE_STR(&r->headers_in.host->value));
+        off += n;
     }
 
     if (r->headers_in.referer) {
-        p = ngx_snprintf(buf, len, ", referrer: \"%V\"",
-                         &r->headers_in.referer->value);
-        buf = p;
+        NGX_SAFE_SNPRINTF(&n, buf + off, len - off, ", referrer: \"%V\"",
+                          NGX_SAFE_STR(&r->headers_in.referer->value));
+        off += n;
     }
 
-    return buf;
+    return off;
+}
+
+
+/* r->log_handler: buf is a plain pointer to its len bytes, as above */
+__unsafe static u_char *
+ngx_http_log_error_handler(ngx_http_request_t *r, ngx_http_request_t *sr,
+    u_char *buf, size_t len)
+{
+    u_char  *__bidi_indexable p;
+
+    p = __unsafe_forge_bidi_indexable(u_char *, buf, len);
+
+    return __unsafe_forge_single(u_char *,
+                                 p + ngx_http_log_request_text(r, sr, p, len));
 }

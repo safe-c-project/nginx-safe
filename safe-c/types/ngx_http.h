@@ -477,6 +477,8 @@ struct ngx_http_cleanup_s {
 
 /* as nginx declares them: they free nothing and keep no pointer the module passes */
 ngx_int_t ngx_http_discard_request_body(ngx_http_request_t *r);
+/* frees nothing of c but its pool, which ngx_http_close_connection took */
+void ngx_close_connection(ngx_connection_t *c);
 /* the handler's calls, as nginx declares them: they free nothing the module
    passes; what they keep (the output chain, the open file) is pool memory of r */
 ngx_int_t ngx_http_arg(ngx_http_request_t *r, u_char *__counted_by(len) name, size_t len,
@@ -486,7 +488,7 @@ ngx_int_t ngx_http_set_disable_symlinks(ngx_http_request_t *r,
 ngx_int_t ngx_http_set_etag(ngx_http_request_t *r);
 ngx_int_t ngx_http_set_content_type(ngx_http_request_t *r);
 ngx_int_t ngx_http_send_header(ngx_http_request_t *r);
-ngx_int_t ngx_http_output_filter(ngx_http_request_t *r, ngx_chain_t *chain);
+ngx_int_t ngx_http_output_filter(ngx_http_request_t *r, ngx_chain_t *_Nullable chain);
 
 /* from ngx_http_variables.h: null on an error, or for a variable that is not
    found; ngx_http_get_variable's prefix handlers keep no pointer to name */

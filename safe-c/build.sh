@@ -11,7 +11,7 @@ export SDKROOT=${SDKROOT:-$(xcrun --show-sdk-path)}
 CONF="--with-mail --with-http_mp4_module --without-http_rewrite_module --without-http_gzip_module
  --without-http_proxy_module --without-http_fastcgi_module --without-http_uwsgi_module
  --without-http_scgi_module --without-http_grpc_module --without-http_memcached_module
- --without-http_upstream_hash_module --without-http_ssi_module --without-http_userid_module
+ --without-http_upstream_hash_module --without-http_userid_module --with-http_auth_request_module
  --without-http_auth_basic_module --without-http_mirror_module"
 case $V in
   plain) CC=/usr/bin/clang; EXTRA="" ;;
@@ -29,7 +29,7 @@ if [ ! -f objs-$V/Makefile ]; then
 fi
 # The Safe C files, each with the include variables of its Makefile rule.
 SAFE_FILES="src/core/ngx_safe_log:CORE src/mail/ngx_mail_handler:MAIL src/mail/ngx_mail_auth_http_module:MAIL
- src/mail/ngx_mail_proxy_module:MAIL"
+ src/mail/ngx_mail_proxy_module:MAIL src/http/ngx_http_request:HTTP"
 if [ $V = safe ]; then
   # Rewrite the compile rules of the Safe C files (once; the rewrite is idempotent). -I becomes
   # -isystem so nginx's headers are trusted declarations; safe-c/types holds the types files.
