@@ -8,6 +8,8 @@
 #include <ngx_config.h>
 #include <ngx_core.h>
 #include <ngx_safe_c.h>
+#include "ngx_safe_types.h"
+#include "ngx_safe_log.h"
 
 
 static ngx_int_t ngx_test_full_name(ngx_str_t *name);
@@ -21,36 +23,24 @@ static ngx_int_t ngx_file_init_path(ngx_conf_t *cf, ngx_path_t *path);
 
 
 /*
- * Safe C: what the checker cannot follow is in the small __unsafe functions
- * below, each with the reason. -Wunused-unsafe is off for them: with
- * ownership checking off some bodies need nothing unsafe.
+ * Safe C: the typed forms of nginx's arrays, conf slots, cleanups, strings
+ * and logs are in ngx_safe_types.h and ngx_safe_log.h. What is left for this
+ * file is in the small __unsafe functions below, each with the reason: libc
+ * and OS calls with no contract, an atomic in shared memory, and calls
+ * through ngx_tree_ctx_t's handler fields. -Wunused-unsafe is off for them:
+ * with ownership checking off some bodies need nothing unsafe.
  */
+
+/* cycle->paths is an array of ngx_path_t pointers */
+NGX_ARRAY_OF_PTR(ngx_file_paths, ngx_path_t)
+
+/* a path directive's field in its module's conf is an ngx_path_t * */
+NGX_CONF_SLOT_PTR_OF(ngx_file_conf_path, ngx_path_t)
+
 #ifdef __SAFE_C__
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-unsafe"
 #endif
-
-/*
- * nginx keeps a NUL after the len bytes of every file name it builds (each
- * is allocated len + 1, as ngx_get_full_name and ngx_create_temp_file do), or
- * writes one into the name to cut it short (ngx_create_path); the count of
- * ngx_str_t stops before it, so the terminated view is made here.
- */
-__unsafe static const char *__null_terminated
-ngx_file_cstr(u_char *name)
-{
-    return __unsafe_forge_null_terminated(const char *, name);
-}
-
-
-/* the same name as bytes up to and including its NUL, to cut it in place */
-__unsafe static u_char *__bidi_indexable
-ngx_file_name_bytes(u_char *name)
-{
-    return __unsafe_forge_bidi_indexable(u_char *, name,
-                                         ngx_strlen(name) + 1);
-}
-
 
 /* chown() has no ownership contract in safecc; it keeps nothing */
 __unsafe static int
@@ -99,138 +89,11 @@ ngx_temp_number_add(ngx_uint_t collision, ngx_atomic_uint_t *add)
 }
 
 
-/*
- * cln->data is the ngx_pool_cleanup_file_t that ngx_pool_cleanup_add
- * allocated for it, untyped. name is a block of the same pool, and a pool
- * runs its cleanups before it frees its blocks.
- */
-__unsafe static void
-ngx_file_set_cleanup(ngx_pool_cleanup_t *cln, ngx_uint_t clean, ngx_fd_t fd,
-    u_char *name, ngx_log_t *log)
-{
-    ngx_pool_cleanup_file_t  *clnf;
-
-    cln->handler = clean ? ngx_pool_delete_file : ngx_pool_cleanup_file;
-    clnf = __unsafe_forge_single(ngx_pool_cleanup_file_t *, cln->data);
-
-    clnf->fd = fd;
-    clnf->name = name;
-    clnf->log = log;
-}
-
-
-/*
- * cmd->offset is where the directive's field is in the module's conf struct;
- * the field is read and set here, as nginx's API has no pointer to pointer rule
- */
-__unsafe static ngx_path_t *_Nullable
-ngx_file_conf_path_get(void *conf, ngx_command_t *cmd)
-{
-    return *__unsafe_forge_single(ngx_path_t *__single *,
-                       (char *__unsafe_indexable) conf + cmd->offset);
-}
-
-
-__unsafe static void
-ngx_file_conf_path_set(void *conf, ngx_command_t *cmd, ngx_path_t *path)
-{
-    *__unsafe_forge_single(ngx_path_t *__single *,
-                (char *__unsafe_indexable) conf + cmd->offset) = path;
-}
-
-
-__unsafe static ngx_uint_t *
-ngx_file_conf_uint_slot(void *conf, ngx_command_t *cmd)
-{
-    return __unsafe_forge_single(ngx_uint_t *,
-                      (char *__unsafe_indexable) conf + cmd->offset);
-}
-
-
-/* ngx_conf_t's args is an untyped array; it holds the directive's words */
-__unsafe static ngx_str_t *__bidi_indexable
-ngx_file_conf_args(ngx_conf_t *cf)
-{
-    return __unsafe_forge_bidi_indexable(ngx_str_t *, cf->args->elts,
-                                         cf->args->nelts * sizeof(ngx_str_t));
-}
-
-
-/* cycle->paths is an untyped array of ngx_path_t pointers; i is checked */
-__unsafe static ngx_path_t *
-ngx_file_cycle_path(ngx_cycle_t *cycle, ngx_uint_t i)
-{
-    ngx_path_t  **p;
-
-    p = __unsafe_forge_bidi_indexable(ngx_path_t **, cycle->paths.elts,
-                                      cycle->paths.nelts
-                                      * sizeof(ngx_path_t *));
-    return p[i];
-}
-
-
-/* path is a block of the configuration pool, which outlives the array */
-__unsafe static ngx_int_t
-ngx_file_cycle_paths_push(ngx_cycle_t *cycle, ngx_path_t *path)
-{
-    ngx_path_t  **p;
-
-    p = __unsafe_forge_single(ngx_path_t **, ngx_array_push(&cycle->paths));
-    if (p == NULL) {
-        return NGX_ERROR;
-    }
-
-    *p = path;
-
-    return NGX_OK;
-}
-
-
-/*
- * a conf handler returns a static message, NGX_CONF_ERROR ((void *) -1, not
- * a pointer to anything) or NGX_CONF_OK as char *; nginx only reads the message
- */
-__unsafe static char *_Static
-ngx_file_conf_msg(const char *_Static msg)
-{
-    return __unsafe_forge_single(char *, msg);
-}
-
-
-__unsafe static char *_Static
-ngx_file_conf_error(void)
-{
-    return __unsafe_forge_single(char *, NGX_CONF_ERROR);
-}
-
-
-/*
- * ngx_str_t has no pool mark, so storing a block of a pool in one is not
- * followed; every name set here is a block of the pool that holds the
- * string's struct (a request's temp file) or of the cycle's pool (the
- * configuration), which outlives it
- */
-__unsafe static void
-ngx_file_str_set(ngx_str_t *s, u_char *__counted_by(len) data, size_t len)
-{
-    s->len = len;
-    s->data = data;
-}
-
-
 /* the log of the rename's caller outlives the copy */
 __unsafe static void
 ngx_file_copy_set_log(ngx_copy_file_t *cf, ngx_log_t *log)
 {
     cf->log = log;
-}
-
-
-/* a pool's log lives as long as the pool */
-__unsafe static ngx_log_t *
-ngx_file_pool_log(ngx_pool_t *pool)
-{
-    return pool->log;
 }
 
 
@@ -308,126 +171,6 @@ ngx_file_de_info(u_char *name, ngx_dir_t *dir)
 }
 
 
-/* the cycle's log lives as long as the cycle */
-__unsafe static ngx_log_t *
-ngx_file_cycle_log(ngx_cycle_t *cycle)
-{
-    return cycle->log;
-}
-
-
-/*
- * ngx_log_error is variadic and reads its arguments by nginx's own format
- * codes, so checked code never passes it a format: each helper below fixes
- * the format, and its conversions match the arguments it adds. op is one of
- * nginx's *_n names ("open()"); names are NUL terminated, as above.
- */
-__unsafe static void
-ngx_file_log_failed(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
-    const char *op, u_char *name)
-{
-    ngx_log_error(level, log, err, "%s \"%s\" failed", op, name);
-}
-
-
-__unsafe static void
-ngx_file_log_failed2(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
-    const char *op, u_char *from, u_char *to)
-{
-    ngx_log_error(level, log, err, "%s \"%s\" to \"%s\" failed", op, from, to);
-}
-
-
-__unsafe static void
-ngx_file_log_warn(ngx_temp_file_t *tf)
-{
-    ngx_log_error(tf->log_level, tf->file.log, 0, "%s %V",
-                  tf->warn, &tf->file.name);
-}
-
-
-__unsafe static void
-ngx_file_log_chown(ngx_log_t *log, u_char *name, ngx_uid_t user)
-{
-    ngx_log_error(NGX_LOG_EMERG, log, ngx_errno,
-                  "chown(\"%s\", %d) failed", name, user);
-}
-
-
-/* a read or write moved fewer than all of the bytes asked for */
-__unsafe static void
-ngx_file_log_short(ngx_log_t *log, ngx_uint_t write, ssize_t n, off_t size,
-    u_char *name)
-{
-    if (write) {
-        ngx_log_error(NGX_LOG_ALERT, log, 0,
-                      ngx_write_fd_n " has written only %z of %O to %s",
-                      n, size, name);
-
-    } else {
-        ngx_log_error(NGX_LOG_ALERT, log, 0,
-                      ngx_read_fd_n " has read only %z of %O from %s",
-                      n, size, name);
-    }
-}
-
-
-__unsafe static void
-ngx_file_log_invalid(ngx_conf_t *cf, ngx_str_t *value)
-{
-    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "invalid value \"%V\"", value);
-}
-
-
-typedef enum {
-    NGX_FILE_MSG_PATH_USED = 0,
-    NGX_FILE_MSG_PATH_DEFAULT_TWICE,
-    NGX_FILE_MSG_PATH_DEFAULT,
-    NGX_FILE_MSG_PATH_LEVELS
-} ngx_file_path_msg_e;
-
-
-/* q is the cycle's path whose name a new path repeats */
-__unsafe static void
-ngx_file_log_path(ngx_conf_t *cf, ngx_file_path_msg_e msg, ngx_path_t *q)
-{
-    switch (msg) {
-
-    case NGX_FILE_MSG_PATH_USED:
-        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                           "the same path name \"%V\" "
-                           "used in %s:%ui and",
-                           &q->name, q->conf_file, q->line);
-        break;
-
-    case NGX_FILE_MSG_PATH_DEFAULT_TWICE:
-        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                      "the default path name \"%V\" has "
-                      "the same name as another default path, "
-                      "but the different levels, you need to "
-                      "redefine one of them in http section",
-                      &q->name);
-        break;
-
-    case NGX_FILE_MSG_PATH_DEFAULT:
-        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                      "the path name \"%V\" in %s:%ui has "
-                      "the same name as default path, but "
-                      "the different levels, you need to "
-                      "define default path in http section",
-                      &q->name, q->conf_file, q->line);
-        break;
-
-    case NGX_FILE_MSG_PATH_LEVELS:
-        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                           "the same path name \"%V\" in %s:%ui "
-                           "has the different levels than",
-                           &q->name, q->conf_file, q->line);
-        break;
-    }
-}
-
-
 /*
  * a path is a block of the configuration pool; the strings it points at
  * are configuration strings (blocks of that pool, or literals), which it
@@ -440,22 +183,6 @@ ngx_file_path_alloc(ngx_conf_t *cf)
 }
 
 
-/* the number into the 11 bytes at p: 10 digits and a NUL */
-__unsafe static void
-ngx_file_put_number(u_char *__counted_by(11) p, uint32_t n)
-{
-    (void) ngx_snprintf(p, 11, "%010uD%Z", n);
-}
-
-
-/* to's name, a dot, the number and a NUL into the size bytes at name */
-__unsafe static void
-ngx_file_put_temp_name(u_char *__counted_by(size) name, size_t size,
-    ngx_str_t *to, uint32_t n)
-{
-    (void) ngx_snprintf(name, size, "%*s.%010uD%Z", to->len, to->data, n);
-}
-
 /*
  * the handler's type declares prev nonnull, but it is null at the top
  * level; prev is the level above's data, which it still holds
@@ -467,10 +194,174 @@ ngx_walk_tree_init(ngx_tree_ctx_t *ctx, void *data,
     return ctx->init_handler(data, prev);
 }
 
+
+/*
+ * q->conf_file (_Unchecked: ngx_path_t keeps it for messages only); nginx
+ * names it only for a path from a directive, which sets it
+ */
+static const char *__null_terminated
+ngx_file_path_conf_file(ngx_path_t *q)
+{
+    const char  *__null_terminated s;
+
+    s = "";
+
+    __unsafe {
+        if (q->conf_file) {
+            s = ngx_safe_cstr(q->conf_file);
+        }
+    }
+
+    return s;
+}
+
 #ifdef __SAFE_C__
 #pragma clang diagnostic pop
 #endif
 
+
+/*
+ * The messages. op is one of nginx's *_n names ("open()"); names are NUL
+ * terminated, as nginx builds them (ngx_safe_cstr).
+ */
+static void
+ngx_file_log_failed(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
+    const char *__null_terminated op, u_char *name)
+{
+    NGX_SAFE_LOG(level, log, err, "%s \"%s\" failed",
+                 NGX_SAFE_CSTR(op), NGX_SAFE_CSTR(ngx_safe_cstr(name)));
+}
+
+
+static void
+ngx_file_log_failed2(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
+    const char *__null_terminated op, u_char *from, u_char *to)
+{
+    NGX_SAFE_LOG(level, log, err, "%s \"%s\" to \"%s\" failed",
+                 NGX_SAFE_CSTR(op), NGX_SAFE_CSTR(ngx_safe_cstr(from)),
+                 NGX_SAFE_CSTR(ngx_safe_cstr(to)));
+}
+
+
+static void
+ngx_file_log_warn(ngx_temp_file_t *tf)
+{
+    NGX_SAFE_LOG(tf->log_level, tf->file.log, 0, "%s %V",
+                 NGX_SAFE_STATIC_CSTR(tf->warn), NGX_SAFE_STR(&tf->file.name));
+}
+
+
+static void
+ngx_file_log_chown(ngx_log_t *log, u_char *name, ngx_uid_t user)
+{
+    NGX_SAFE_LOG(NGX_LOG_EMERG, log, ngx_errno, "chown(\"%s\", %d) failed",
+                 NGX_SAFE_CSTR(ngx_safe_cstr(name)), NGX_SAFE_CINT(user));
+}
+
+
+/* a read or write moved fewer than all of the bytes asked for */
+static void
+ngx_file_log_short(ngx_log_t *log, ngx_uint_t write, ssize_t n, off_t size,
+    u_char *name)
+{
+    if (write) {
+        NGX_SAFE_LOG(NGX_LOG_ALERT, log, 0,
+                     ngx_write_fd_n " has written only %z of %O to %s",
+                     NGX_SAFE_SSIZE(n), NGX_SAFE_OFF(size),
+                     NGX_SAFE_CSTR(ngx_safe_cstr(name)));
+
+    } else {
+        NGX_SAFE_LOG(NGX_LOG_ALERT, log, 0,
+                     ngx_read_fd_n " has read only %z of %O from %s",
+                     NGX_SAFE_SSIZE(n), NGX_SAFE_OFF(size),
+                     NGX_SAFE_CSTR(ngx_safe_cstr(name)));
+    }
+}
+
+
+static void
+ngx_file_log_invalid(ngx_conf_t *cf, ngx_str_t *value)
+{
+    NGX_SAFE_CONF_LOG(NGX_LOG_EMERG, cf, 0, "invalid value \"%V\"",
+                      NGX_SAFE_STR(value));
+}
+
+
+typedef enum {
+    NGX_FILE_MSG_PATH_USED = 0,
+    NGX_FILE_MSG_PATH_DEFAULT_TWICE,
+    NGX_FILE_MSG_PATH_DEFAULT,
+    NGX_FILE_MSG_PATH_LEVELS
+} ngx_file_path_msg_e;
+
+
+/* q is the cycle's path whose name a new path repeats */
+static void
+ngx_file_log_path(ngx_conf_t *cf, ngx_file_path_msg_e msg, ngx_path_t *q)
+{
+    switch (msg) {
+
+    case NGX_FILE_MSG_PATH_USED:
+        NGX_SAFE_CONF_LOG(NGX_LOG_EMERG, cf, 0,
+                          "the same path name \"%V\" "
+                          "used in %s:%ui and",
+                          NGX_SAFE_STR(&q->name),
+                          NGX_SAFE_CSTR(ngx_file_path_conf_file(q)),
+                          NGX_SAFE_UINT(q->line));
+        break;
+
+    case NGX_FILE_MSG_PATH_DEFAULT_TWICE:
+        NGX_SAFE_LOG(NGX_LOG_EMERG, cf->log, 0,
+                     "the default path name \"%V\" has "
+                     "the same name as another default path, "
+                     "but the different levels, you need to "
+                     "redefine one of them in http section",
+                     NGX_SAFE_STR(&q->name));
+        break;
+
+    case NGX_FILE_MSG_PATH_DEFAULT:
+        NGX_SAFE_LOG(NGX_LOG_EMERG, cf->log, 0,
+                     "the path name \"%V\" in %s:%ui has "
+                     "the same name as default path, but "
+                     "the different levels, you need to "
+                     "define default path in http section",
+                     NGX_SAFE_STR(&q->name),
+                     NGX_SAFE_CSTR(ngx_file_path_conf_file(q)),
+                     NGX_SAFE_UINT(q->line));
+        break;
+
+    case NGX_FILE_MSG_PATH_LEVELS:
+        NGX_SAFE_CONF_LOG(NGX_LOG_EMERG, cf, 0,
+                          "the same path name \"%V\" in %s:%ui "
+                          "has the different levels than",
+                          NGX_SAFE_STR(&q->name),
+                          NGX_SAFE_CSTR(ngx_file_path_conf_file(q)),
+                          NGX_SAFE_UINT(q->line));
+        break;
+    }
+}
+
+
+/* the number into the 11 bytes at p: 10 digits and a NUL */
+static void
+ngx_file_put_number(u_char *__counted_by(11) p, uint32_t n)
+{
+    size_t  len;
+
+    NGX_SAFE_SNPRINTF(&len, p, 11, "%010uD%Z", NGX_SAFE_UINT32(n));
+}
+
+
+/* to's name, a dot, the number and a NUL into the size bytes at name */
+static void
+ngx_file_put_temp_name(u_char *__counted_by(size) name, size_t size,
+    ngx_str_t *to, uint32_t n)
+{
+    size_t  len;
+
+    NGX_SAFE_SNPRINTF(&len, name, size, "%*s.%010uD%Z",
+                      NGX_SAFE_BYTES(to->data, to->len), NGX_SAFE_UINT32(n));
+}
 
 ngx_int_t
 ngx_get_full_name(ngx_pool_t *pool, ngx_str_t *prefix, ngx_str_t *name)
@@ -511,7 +402,7 @@ ngx_get_full_name(ngx_pool_t *pool, ngx_str_t *prefix, ngx_str_t *name)
     ngx_memcpy(p, name->data, name->len);
     p[name->len] = '\0';
 
-    ngx_file_str_set(name, n, len + name->len);
+    ngx_safe_str_set(name, n, len + name->len);
 
     return NGX_OK;
 }
@@ -633,7 +524,7 @@ ngx_create_temp_file(ngx_file_t *file, ngx_path_t *path, ngx_pool_t *pool,
         return NGX_ERROR;
     }
 
-    ngx_file_str_set(&file->name, data, len);
+    ngx_safe_str_set(&file->name, data, len);
 
 #if 0
     for (i = 0; i < file->name.len; i++) {
@@ -674,8 +565,8 @@ ngx_create_temp_file(ngx_file_t *file, ngx_path_t *path, ngx_pool_t *pool,
 
         if (file->fd != NGX_INVALID_FILE) {
 
-            ngx_file_set_cleanup(cln, clean, file->fd, file->name.data,
-                                 ngx_file_pool_log(pool));
+            ngx_safe_cleanup_file(cln, clean, file->fd, file->name.data,
+                                 ngx_safe_pool_log(pool));
 
             return NGX_OK;
         }
@@ -748,7 +639,7 @@ ngx_create_path(ngx_file_t *file, ngx_path_t *path)
         ngx_log_debug1(NGX_LOG_DEBUG_CORE, file->log, 0,
                        "temp file: \"%s\"", file->name.data);
 
-        if (ngx_create_dir(ngx_file_cstr(file->name.data), 0700)
+        if (ngx_create_dir(ngx_safe_cstr(file->name.data), 0700)
             == NGX_FILE_ERROR)
         {
             err = ngx_errno;
@@ -773,7 +664,7 @@ ngx_create_full_path(u_char *dir, ngx_uint_t access)
     ngx_err_t   err;
 
     err = 0;
-    d = ngx_file_name_bytes(dir);
+    d = ngx_safe_cstr_bytes(dir);
 
 #if (NGX_WIN32)
     p = d + 3;
@@ -790,7 +681,7 @@ ngx_create_full_path(u_char *dir, ngx_uint_t access)
 
         *p = '\0';
 
-        if (ngx_create_dir(ngx_file_cstr(dir), access) == NGX_FILE_ERROR) {
+        if (ngx_create_dir(ngx_safe_cstr(dir), access) == NGX_FILE_ERROR) {
             err = ngx_errno;
 
             switch (err) {
@@ -832,25 +723,25 @@ ngx_conf_set_path_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_path_t  *path;
 
     if (ngx_file_conf_path_get(conf, cmd)) {
-        return ngx_file_conf_msg("is duplicate");
+        return ngx_safe_conf_msg("is duplicate");
     }
 
     path = ngx_file_path_alloc(cf);
     if (path == NULL) {
-        return ngx_file_conf_error();
+        return ngx_safe_conf_error();
     }
 
-    value = ngx_file_conf_args(cf);
+    value = ngx_safe_conf_args(cf);
 
     path->name = value[1];
 
     /* an empty name has no last byte */
     if (path->name.len && path->name.data[path->name.len - 1] == '/') {
-        ngx_file_str_set(&path->name, path->name.data, path->name.len - 1);
+        ngx_safe_str_set(&path->name, path->name.data, path->name.len - 1);
     }
 
     if (ngx_conf_full_name(cf->cycle, &path->name, 0) != NGX_OK) {
-        return ngx_file_conf_error();
+        return ngx_safe_conf_error();
     }
 
     path->conf_file = cf->conf_file->file.name.data;
@@ -859,7 +750,7 @@ ngx_conf_set_path_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     for (i = 0, n = 2; n < cf->args->nelts; i++, n++) {
         level = ngx_atoi(value[n].data, value[n].len);
         if (level == NGX_ERROR || level == 0) {
-            return ngx_file_conf_msg("invalid value");
+            return ngx_safe_conf_msg("invalid value");
         }
 
         path->level[i] = level;
@@ -867,17 +758,17 @@ ngx_conf_set_path_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     if (path->len > 10 + i) {
-        return ngx_file_conf_msg("invalid value");
+        return ngx_safe_conf_msg("invalid value");
     }
 
     ngx_file_conf_path_set(conf, cmd, path);
 
     k = ngx_file_add_path(cf, path);
     if (k == NGX_ERROR) {
-        return ngx_file_conf_error();
+        return ngx_safe_conf_error();
     }
 
-    ngx_file_conf_path_set(conf, cmd, ngx_file_cycle_path(cf->cycle, k));
+    ngx_file_conf_path_set(conf, cmd, ngx_file_paths_get(&cf->cycle->paths, k));
 
     return NGX_CONF_OK;
 }
@@ -910,7 +801,7 @@ ngx_conf_merge_path_value(ngx_conf_t *cf, ngx_path_t *_Unchecked *path,
 
     p = ngx_pcalloc(cf->pool, sizeof(ngx_path_t));
     if (p == NULL) {
-        return ngx_file_conf_error();
+        return ngx_safe_conf_error();
     }
 
     *path = p;
@@ -923,10 +814,10 @@ ngx_conf_merge_path_value(ngx_conf_t *cf, ngx_path_t *_Unchecked *path,
 
     k = ngx_file_init_path(cf, p);
     if (k == NGX_ERROR) {
-        return ngx_file_conf_error();
+        return ngx_safe_conf_error();
     }
 
-    *path = ngx_file_cycle_path(cf->cycle, k);
+    *path = ngx_file_paths_get(&cf->cycle->paths, k);
 
     return NGX_CONF_OK;
 }
@@ -947,7 +838,7 @@ ngx_add_path(ngx_conf_t *cf, ngx_path_t *_Unchecked *slot)
     }
 
     __unsafe {
-        *slot = ngx_file_cycle_path(cf->cycle, k);
+        *slot = ngx_file_paths_get(&cf->cycle->paths, k);
     }
 
     return NGX_OK;
@@ -1000,13 +891,13 @@ ngx_conf_set_access_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_str_t   *value;
     ngx_uint_t   i, right, shift, *access, user;
 
-    access = ngx_file_conf_uint_slot(conf, cmd);
+    access = ngx_safe_conf_uint(conf, cmd);
 
     if (*access != NGX_CONF_UNSET_UINT) {
-        return ngx_file_conf_msg("is duplicate");
+        return ngx_safe_conf_msg("is duplicate");
     }
 
-    value = ngx_file_conf_args(cf);
+    value = ngx_safe_conf_args(cf);
 
     *access = 0;
     user = 0600;
@@ -1058,7 +949,7 @@ invalid:
 
     ngx_file_log_invalid(cf, &value[i]);
 
-    return ngx_file_conf_error();
+    return ngx_safe_conf_error();
 }
 
 
@@ -1074,7 +965,7 @@ ngx_file_add_path(ngx_conf_t *cf, ngx_path_t *path)
     ngx_path_t  *q;
 
     for (i = 0; i < cf->cycle->paths.nelts; i++) {
-        q = ngx_file_cycle_path(cf->cycle, i);
+        q = ngx_file_paths_get(&cf->cycle->paths, i);
 
         if (q->name.len == path->name.len
             && ngx_memcmp(q->name.data, path->name.data, path->name.len)
@@ -1112,7 +1003,7 @@ ngx_file_add_path(ngx_conf_t *cf, ngx_path_t *path)
         }
     }
 
-    if (ngx_file_cycle_paths_push(cf->cycle, path) != NGX_OK) {
+    if (ngx_file_paths_append(&cf->cycle->paths, path) != NGX_OK) {
         return NGX_ERROR;
     }
 
@@ -1128,12 +1019,12 @@ ngx_create_paths(ngx_cycle_t *cycle, ngx_uid_t user)
     ngx_log_t        *log;
     ngx_path_t       *path;
 
-    log = ngx_file_cycle_log(cycle);
+    log = ngx_safe_cycle_log(cycle);
 
     for (i = 0; i < cycle->paths.nelts; i++) {
-        path = ngx_file_cycle_path(cycle, i);
+        path = ngx_file_paths_get(&cycle->paths, i);
 
-        if (ngx_create_dir(ngx_file_cstr(path->name.data), 0700)
+        if (ngx_create_dir(ngx_safe_cstr(path->name.data), 0700)
             == NGX_FILE_ERROR)
         {
             err = ngx_errno;
@@ -1152,7 +1043,7 @@ ngx_create_paths(ngx_cycle_t *cycle, ngx_uid_t user)
         {
         ngx_file_info_t   fi;
 
-        if (ngx_file_stat(ngx_file_cstr(path->name.data), &fi)
+        if (ngx_file_stat(ngx_safe_cstr(path->name.data), &fi)
             == NGX_FILE_ERROR)
         {
             ngx_file_log_failed(NGX_LOG_EMERG, log, ngx_errno,
@@ -1161,7 +1052,7 @@ ngx_create_paths(ngx_cycle_t *cycle, ngx_uid_t user)
         }
 
         if (fi.st_uid != user) {
-            if (ngx_file_chown(ngx_file_cstr(path->name.data), user) == -1) {
+            if (ngx_file_chown(ngx_safe_cstr(path->name.data), user) == -1) {
                 ngx_file_log_chown(log, path->name.data, user);
                 return NGX_ERROR;
             }
@@ -1172,7 +1063,7 @@ ngx_create_paths(ngx_cycle_t *cycle, ngx_uid_t user)
         {
             fi.st_mode |= (S_IRUSR|S_IWUSR|S_IXUSR);
 
-            if (ngx_file_chmod(ngx_file_cstr(path->name.data), fi.st_mode)
+            if (ngx_file_chmod(ngx_safe_cstr(path->name.data), fi.st_mode)
                 == -1)
             {
                 ngx_file_log_failed(NGX_LOG_EMERG, log, ngx_errno,
@@ -1198,7 +1089,7 @@ ngx_ext_rename_file(ngx_str_t *src, ngx_str_t *to, ngx_ext_rename_file_t *ext)
 #if !(NGX_WIN32)
 
     if (ext->access) {
-        if (ngx_file_chmod(ngx_file_cstr(src->data), ext->access)
+        if (ngx_file_chmod(ngx_safe_cstr(src->data), ext->access)
             == NGX_FILE_ERROR)
         {
             ngx_file_log_failed(NGX_LOG_CRIT, ext->log, ngx_errno,
@@ -1219,7 +1110,7 @@ ngx_ext_rename_file(ngx_str_t *src, ngx_str_t *to, ngx_ext_rename_file_t *ext)
         }
     }
 
-    if (ngx_rename_file(ngx_file_cstr(src->data), ngx_file_cstr(to->data))
+    if (ngx_rename_file(ngx_safe_cstr(src->data), ngx_safe_cstr(to->data))
         != NGX_FILE_ERROR)
     {
         return NGX_OK;
@@ -1242,7 +1133,7 @@ ngx_ext_rename_file(ngx_str_t *src, ngx_str_t *to, ngx_ext_rename_file_t *ext)
             goto failed;
         }
 
-        if (ngx_rename_file(ngx_file_cstr(src->data), ngx_file_cstr(to->data))
+        if (ngx_rename_file(ngx_safe_cstr(src->data), ngx_safe_cstr(to->data))
             != NGX_FILE_ERROR)
         {
             return NGX_OK;
@@ -1281,12 +1172,12 @@ ngx_ext_rename_file(ngx_str_t *src, ngx_str_t *to, ngx_ext_rename_file_t *ext)
 
         if (ngx_copy_file(src->data, name, &cf) == NGX_OK) {
 
-            if (ngx_rename_file(ngx_file_cstr(name), ngx_file_cstr(to->data))
+            if (ngx_rename_file(ngx_safe_cstr(name), ngx_safe_cstr(to->data))
                 != NGX_FILE_ERROR)
             {
                 ngx_free(name);
 
-                if (ngx_delete_file(ngx_file_cstr(src->data))
+                if (ngx_delete_file(ngx_safe_cstr(src->data))
                     == NGX_FILE_ERROR)
                 {
                     ngx_file_log_failed(NGX_LOG_CRIT, ext->log, ngx_errno,
@@ -1300,7 +1191,7 @@ ngx_ext_rename_file(ngx_str_t *src, ngx_str_t *to, ngx_ext_rename_file_t *ext)
             ngx_file_log_failed2(NGX_LOG_CRIT, ext->log, ngx_errno,
                                  ngx_rename_file_n, name, to->data);
 
-            if (ngx_delete_file(ngx_file_cstr(name)) == NGX_FILE_ERROR) {
+            if (ngx_delete_file(ngx_safe_cstr(name)) == NGX_FILE_ERROR) {
                 ngx_file_log_failed(NGX_LOG_CRIT, ext->log, ngx_errno,
                                 ngx_delete_file_n, name);
 
@@ -1315,7 +1206,7 @@ ngx_ext_rename_file(ngx_str_t *src, ngx_str_t *to, ngx_ext_rename_file_t *ext)
 failed:
 
     if (ext->delete_file) {
-        if (ngx_delete_file(ngx_file_cstr(src->data)) == NGX_FILE_ERROR) {
+        if (ngx_delete_file(ngx_safe_cstr(src->data)) == NGX_FILE_ERROR) {
             ngx_file_log_failed(NGX_LOG_CRIT, ext->log, ngx_errno,
                                 ngx_delete_file_n, src->data);
         }
@@ -1347,7 +1238,7 @@ ngx_copy_file(u_char *from, u_char *to, ngx_copy_file_t *cf)
     buf = NULL;
     nfd = NGX_INVALID_FILE;
 
-    fd = ngx_open_file(ngx_file_cstr(from), NGX_FILE_RDONLY, NGX_FILE_OPEN, 0);
+    fd = ngx_open_file(ngx_safe_cstr(from), NGX_FILE_RDONLY, NGX_FILE_OPEN, 0);
 
     if (fd == NGX_INVALID_FILE) {
         ngx_file_log_failed(NGX_LOG_CRIT, cf->log, ngx_errno,
@@ -1384,7 +1275,7 @@ ngx_copy_file(u_char *from, u_char *to, ngx_copy_file_t *cf)
         goto failed;
     }
 
-    nfd = ngx_open_file(ngx_file_cstr(to), NGX_FILE_WRONLY, NGX_FILE_TRUNCATE,
+    nfd = ngx_open_file(ngx_safe_cstr(to), NGX_FILE_WRONLY, NGX_FILE_TRUNCATE,
                         access);
 
     if (nfd == NGX_INVALID_FILE) {
@@ -1574,7 +1465,7 @@ ngx_walk_tree(ngx_tree_ctx_t *ctx, ngx_str_t *tree)
         *p++ = '/';
         ngx_memcpy(p, name, len + 1);
 
-        ngx_file_str_set(&file, buf, tree->len + 1 + len);
+        ngx_safe_str_set(&file, buf, tree->len + 1 + len);
 
         ngx_log_debug1(NGX_LOG_DEBUG_CORE, ctx->log, 0,
                        "tree path \"%s\"", file.data);
