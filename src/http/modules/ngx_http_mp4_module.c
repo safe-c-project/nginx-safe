@@ -1543,7 +1543,7 @@ ngx_http_mp4_read_moov_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
             return NGX_ERROR;
         }
 
-        ngx_pfree(mp4->request->pool, mp4->buffer);
+        /* the old buffer is freed with the request pool */
         mp4->buffer = NULL;
         mp4->buffer_pos = NULL;
         mp4->buffer_end = NULL;
