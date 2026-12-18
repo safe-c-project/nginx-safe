@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 V=${1:?plain|asan|safe}
-SAFECC=${SAFECC:-$HOME/git/llvm-project/.claude/worktrees/coawait/build.noindex/bin/clang}
+SAFECC=${SAFECC:-$HOME/git/llvm-project/.claude/worktrees/agent-ab6f427773b241060/build.noindex/bin/clang}
 # The fork clang has no default SDK; point it at the system one.
 export SDKROOT=${SDKROOT:-$(xcrun --show-sdk-path)}
 CONF="--with-http_mp4_module --without-http_rewrite_module --without-http_gzip_module
