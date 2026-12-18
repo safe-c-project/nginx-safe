@@ -17,7 +17,8 @@ How the port works:
 - What the checker can't follow is in small `__unsafe` helpers, each with a comment saying why. The ones every
   module needs (arrays, confs, logging, strings, events) are shared, in the headers below.
 - `ngx_get_full_name` copies the name's bytes and then writes the NUL; `ngx_cpystrn` stopped at a NUL inside the name
-  and left the rest of the new name uninitialized.
+  and left the rest of the new name uninitialized (CVE-2026-141133). Its buffer is zeroed as well, so a copy
+  that leaves bytes unwritten sends zeros.
 
 ## Shared typed headers
 
@@ -112,7 +113,7 @@ hash's `void *` values, `r->variables` (counted by the core module's variable co
 build. `ngx_http_variable_null_value` and `true_value` are plain C in `ngx_http_variables_tables.h`, as nginx's header
 declares them writable. The `NGX_PCRE` parts are not checked: this build has no PCRE.
 
-This file holds CVE-2026-89614, an out-of-bounds read in variable handling. In the port a value's bytes are set only
+This file holds CVE-2026-141132, a heap overflow in variable handling. In the port a value's bytes are set only
 with a length they have, every copy into a value is checked against the buffer sized for it, and `r->variables` is
 indexed against the count it was allocated with, so an access past any of them stops the worker instead of reading
 on. One bug of this kind was still in the code: looking up `$http_x_foo` linked every matching header through its
@@ -138,7 +139,9 @@ Changes in behaviour, none visible on the wire (`test/vars.sh` compares 18 cases
 
 `ngx_http_request.c` is the HTTP/1 request lifetime: accepting a connection, reading the request line and headers
 (into large header buffers when they do not fit), finalizing, terminating and freeing a request, keep-alive,
-pipelining and lingering close. It holds CVE-2026-52011, a use after free in request finalization.
+pipelining and lingering close. It holds CVE-2026-137663, a use after free in request finalization (a subrequest made while the body is discarded
+inherits `discard_body` and drops the main request's count a second time). The port has nginx's fix (0cc54fb8c, 1.31.11:
+only the main request discards).
 
 What the checker proves here: every read of the header buffer is bounded by it. The parser's positions
 (`r->request_start`, `r->uri_end` and the rest) are `_Unchecked` addresses in `types/ngx_http.h`, turned into bytes
@@ -154,7 +157,7 @@ What stays trusted: the free itself. A request is the first block of its own poo
 checker is not told that this frees `r`, so a use of `r` after `ngx_http_free_request`, or after a call that may reach
 it (`ngx_http_close_request` once `r->main->count` is 0, `ngx_http_terminate_request`, `ngx_http_finalize_request`), is
 not refused. nginx's reference count and `c->destroyed` are what keep it from one, as before; the use after free class
-of CVE-2026-52011 is therefore not closed by this port. Expressing it would need the request as an `_Owned` pointer
+of CVE-2026-137663 is therefore not closed by this port (`cve/run.sh` reports it missed). Expressing it would need the request as an `_Owned` pointer
 passed through every handler, which nginx's event handlers (`r` stored in `c->data`, reached again from each event)
 do not allow without changing the event layer. The 42 `__unsafe` helpers are that free, the connection free, the pool
 lists above, nginx's handlers stored into event and request fields, the `void *` conf and log data, the request
@@ -171,6 +174,30 @@ Changes in behaviour, none visible on the wire (`test/request.sh` compares 20 ca
 - nginx's handlers (`ngx_http_block_reading` and the like) are stored as small wrappers that call them, so a handler
   field holds a different address; nothing in nginx compares them.
 
+## The 2026 CVEs
+
+nginx fixed ten memory bugs in 1.31.9 and 1.31.11. The compiler tree reduces each to a small Safe C program
+(`clang/utils/safe-c/cve/nginx`). Here `cve/run.sh` does it on the real port: `cve/<id>.patch` takes the upstream fix
+out again, and the script checks what Safe C then does with the port against `cve/expect.txt`. It works on a scratch
+git worktree and exits 1 on a mismatch, on a patch that no longer applies, or while a CVE the reduction catches is
+missed here. This branch started from 1.31.10, so the 1.31.11 fixes for the mp4 module and the request were taken in
+first.
+
+| CVE | File | Reduction | Port | How |
+|---|---|---|---|---|
+| 2026-141138 | mp4 module | stopped | bounded | the 8-byte duration write in `ngx_http_mp4_update_mdhd_atom` is checked code, and its IR has an upper bound check at that line (the atom buffer's `last`) |
+| 2026-141133 | `ngx_file.c` | zeroed | zeroed | `ngx_get_full_name` allocates with `ngx_pcalloc`; the bytes a copy that stops at a NUL leaves are zeros |
+| 2026-141132 | variables | stopped | rejected | linking the headers through `next` again is refused: `'header' is not in a pool, so nothing keeps it as long as 'next' is`. The overflow itself is in the fastcgi module, not ported |
+| 2026-137663 | request | rejected | missed | the request free is a trusted helper, and `r->main` is a pointer that 35 unported http files read. The reduction's handles for `r->main` and `c->data` would change `ngx_http_request_t` for all of them |
+| 2026-113425 | auth_http | rejected | missed | the auth_http connection keeps the session in `pc->data` (set in an `__unsafe` helper), and `ngx_mail_handler.c` frees the session unchecked |
+| 2026-123007, 123633 | HTTP/2 | | not ported | |
+| 2026-121810, 141135 | QUIC | | not ported | |
+| 2026-141128 | OpenSSL | | not ported | |
+
+The reduction's `rejected` for 137663 and 113425 refuses the back pointer itself (`'main' stores a borrow`, `'data'
+stores a borrow`). Its fix, a `pool.h` handle, makes the bug run harmlessly (the stale handle finds nothing), so even
+with that design the patch would build, and the gate could not show the catch at compile time.
+
 ## Run it
 
 ```sh
@@ -182,6 +209,7 @@ safe-c/test/mail.sh       # POP3 and SMTP logins through auth_http on both build
 safe-c/test/vars.sh       # 18 requests whose X-Vars header and access log use most variables, both builds (or: vars.sh asan)
 safe-c/test/request.sh    # 20 request-lifetime cases (keep-alive, pipelining, bodies, large headers, 400/413/414, timeouts), both builds (or: request.sh asan)
 safe-c/test/safe-log.sh   # the typed log formatter against ngx_snprintf, byte for byte
+safe-c/cve/run.sh        # put each 2026 CVE back into the port and check what Safe C does with it (see below)
 ```
 
 `SAFE_C_FLAGS="-mllvm -safe-c-ownership=false"` turns ownership checking off for either script. That is a reduced
