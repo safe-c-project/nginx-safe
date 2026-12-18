@@ -487,10 +487,13 @@ ngx_http_mp4_log_short_read(ngx_http_mp4_file_t *mp4, ssize_t n)
 
 
 /* mp4->trak is an ngx_array_t of ngx_http_mp4_trak_t, first stored in mp4->traks */
-__unsafe static void
+static void
 ngx_http_mp4_trak_init(ngx_http_mp4_file_t *mp4)
 {
-    mp4->trak.elts = &mp4->traks;
+    __unsafe {
+        mp4->trak.elts = &mp4->traks;
+    }
+
     mp4->trak.size = sizeof(ngx_http_mp4_trak_t);
     mp4->trak.nalloc = 2;
     mp4->trak.pool = mp4->request->pool;
