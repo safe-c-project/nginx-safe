@@ -266,10 +266,10 @@ name(void *conf)                                                              \
     return conf;                                                              \
 }                                                                             \
                                                                               \
-NGX_SAFE_FN void *                                                            \
+__unsafe NGX_SAFE_FN void *                                                   \
 name##_to_void(T *conf)                                                       \
 {                                                                             \
-    return conf;                                                              \
+    return __unsafe_forge_single(void *, conf);                               \
 }
 
 
@@ -488,6 +488,42 @@ ngx_safe_event_connection(ngx_event_t *ev)
 {
     return ev->data;
 }
+
+
+/*
+ * ev->handler. A store into, or a call through, a function pointer field of
+ * nginx's own struct has no ownership rule (the field is a library's); here
+ * the setter's caller passes a function of this program by name, which the
+ * checker matches to ngx_event_handler_pt, and the call runs the handler
+ * nginx or this program set.
+ */
+__unsafe static inline void
+ngx_safe_event_set_handler(ngx_event_t *ev, ngx_event_handler_pt h)
+{
+    ev->handler = h;
+}
+
+
+__unsafe static inline void
+ngx_safe_event_call(ngx_event_t *ev)
+{
+    ev->handler(ev);
+}
+
+
+/* nginx's timers are one global tree, used only by the event loop's thread */
+__unsafe static inline void
+ngx_safe_add_timer(ngx_event_t *ev, ngx_msec_t timer)
+{
+    ngx_add_timer(ev, timer);
+}
+
+
+__unsafe static inline void
+ngx_safe_del_timer(ngx_event_t *ev)
+{
+    ngx_del_timer(ev);
+}
 #endif
 
 
@@ -531,7 +567,7 @@ __unsafe NGX_SAFE_FN T *                                                      \
 name(ngx_http_request_t *r)                                                   \
 {                                                                             \
     return ((void **__unsafe_indexable) r->kind##_conf)                       \
-               [(prefix##_module).ctx_index];                                          \
+               [(prefix##_module).ctx_index];                                 \
 }                                                                             \
                                                                               \
 __unsafe NGX_SAFE_FN T *                                                      \
@@ -539,7 +575,7 @@ name##_cf(ngx_conf_t *cf)                                                     \
 {                                                                             \
     return ((void **__unsafe_indexable)                                       \
                ((ngx_http_conf_ctx_t *) cf->ctx)->kind##_conf)                \
-               [(prefix##_module).ctx_index];                                          \
+               [(prefix##_module).ctx_index];                                 \
 }
 
 
@@ -574,7 +610,7 @@ __unsafe NGX_SAFE_FN T *                                                      \
 name(ngx_mail_session_t *s)                                                   \
 {                                                                             \
     return ((void **__unsafe_indexable) s->kind##_conf)                       \
-               [(prefix##_module).ctx_index];                                          \
+               [(prefix##_module).ctx_index];                                 \
 }                                                                             \
                                                                               \
 __unsafe NGX_SAFE_FN T *                                                      \
@@ -582,7 +618,7 @@ name##_cf(ngx_conf_t *cf)                                                     \
 {                                                                             \
     return ((void **__unsafe_indexable)                                       \
                ((ngx_mail_conf_ctx_t *) cf->ctx)->kind##_conf)                \
-               [(prefix##_module).ctx_index];                                          \
+               [(prefix##_module).ctx_index];                                 \
 }
 
 
