@@ -386,7 +386,12 @@ ngx_get_full_name(ngx_pool_t *pool, ngx_str_t *prefix, ngx_str_t *name)
 
 #endif
 
-    n = ngx_pnalloc(pool, len + name->len + 1);
+    /*
+     * zeroed, like every pool block in Safe C: a copy that leaves bytes
+     * unwritten (CVE-2026-141133, ngx_cpystrn stopping at a NUL) then sends
+     * zeros, not old heap bytes
+     */
+    n = ngx_pcalloc(pool, len + name->len + 1);
     if (n == NULL) {
         return NGX_ERROR;
     }

@@ -3628,7 +3628,7 @@ ngx_http_finalize_connection(ngx_http_request_t *r)
 
     if (r->main->count != 1) {
 
-        if (r->discard_body) {
+        if (r == r->main && r->discard_body) {
             ngx_safe_http_set_read_event_handler(r,
                                             ngx_http_discarded_body_handler);
             ngx_safe_add_timer(r->connection->read, clcf->lingering_timeout);
@@ -3695,7 +3695,7 @@ ngx_http_set_write_handler(ngx_http_request_t *r)
 
     r->http_state = NGX_HTTP_WRITING_REQUEST_STATE;
 
-    if (r->discard_body) {
+    if (r == r->main && r->discard_body) {
         ngx_safe_http_set_read_event_handler(r,
                                             ngx_http_discarded_body_handler);
 
