@@ -42,6 +42,9 @@ Changes in behaviour, none visible on the wire:
 
 The `NGX_MAIL_SSL` parts are not checked: this build has no mail SSL module.
 
+mail.sh found one bug the checker could not: growing a buffer's data range by a new `last` traps when `pos` is
+assigned from itself, since that `pos` keeps the old `pos..last` as its bounds. Both are now made from `start`.
+
 ## Run it
 
 ```sh
@@ -49,6 +52,7 @@ safe-c/build.sh safe      # nginx with ngx_file.c, the mp4 and the auth_http mod
 safe-c/build.sh plain     # stock clang, for comparison
 safe-c/check.sh           # the Safe C check of the three files, ownership on
 safe-c/test/compare.sh    # serve every test MP4 at several ranges from both builds and compare the bytes
+safe-c/test/mail.sh       # POP3 and SMTP logins through auth_http on both builds (or: mail.sh asan), compared byte for byte
 ```
 
 `SAFE_C_FLAGS="-mllvm -safe-c-ownership=false"` turns ownership checking off for either script. That is a reduced
