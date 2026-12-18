@@ -58,6 +58,8 @@
 #define _Zeroed
 #define _Owned
 #define _Unchecked
+#define _Set(ptr, count, new_ptr, new_count)                                  \
+    ((void) ((ptr) = (new_ptr), (count) = (new_count)))
 
 #endif
 

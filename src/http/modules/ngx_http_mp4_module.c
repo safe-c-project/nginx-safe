@@ -797,6 +797,7 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
     u_char                     start_arg[] = "start";
     u_char                     end_arg[] = "end";
     size_t                     root;
+    size_t                     path_len;
     ngx_int_t                  rc, start, end;
     ngx_uint_t                 level, length;
     ngx_str_t                  path, value;
@@ -830,8 +831,8 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
     log = ngx_http_mp4_connection_log(r);
 
     /* Safe C: data is counted by len, so both are set; len only shrinks here */
-    path.len = last - path.data;
-    path.data = path.data;
+    path_len = last - path.data;
+    _Set(path.data, path.len, path.data, path_len);
 
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
                    "http mp4 filename: \"%V\"", &path);
