@@ -203,4 +203,12 @@ ngx_pool_cleanup_t *_Nullable ngx_pool_cleanup_add(ngx_pool_t *p, size_t size);
 ngx_fd_t ngx_open_tempfile(u_char *name, ngx_uint_t persistent, ngx_uint_t access);
 ngx_int_t ngx_set_file_time(u_char *name, ngx_fd_t fd, time_t s);
 ssize_t ngx_write_chain_to_file(ngx_file_t *file, ngx_chain_t *in, off_t offset, ngx_pool_t *pool);
+/* a buffer of size bytes, the buffer struct and its bytes both blocks of pool */
+ngx_buf_t *_Nullable _In_pool ngx_create_temp_buf(ngx_pool_t *pool, size_t size) __attribute__((malloc));
+/* an array of n elements of size bytes, a block of p with its elements in p */
+ngx_array_t *_Nullable _In_pool ngx_array_create(ngx_pool_t *p, ngx_uint_t n, size_t size) __attribute__((malloc));
+/* fill u (or addr) with blocks of pool; keep no pointer they are passed */
+ngx_int_t ngx_parse_url(ngx_pool_t *pool, ngx_url_t *u);
+ngx_int_t ngx_parse_addr(ngx_pool_t *pool, ngx_addr_t *addr, u_char *__counted_by(len) text, size_t len);
+void ngx_inet_set_port(struct sockaddr *sa, in_port_t port);
 #endif
