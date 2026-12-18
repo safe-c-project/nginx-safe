@@ -1,8 +1,8 @@
-# nginx in Safe C: http variables, mp4 module, ngx_file.c and the mail auth_http module
+# nginx in Safe C: the http request, http variables, mp4 module, ngx_file.c and the mail auth_http module
 
-This branch ports `src/http/ngx_http_variables.c`, `src/http/modules/ngx_http_mp4_module.c`, `src/core/ngx_file.c`
-and `src/mail/ngx_mail_auth_http_module.c` to [Safe C](https://github.com/safe-c-project/safe-c). With ownership
-checking on (the default), all four compile with no errors: no use after free, no pointer outliving its pool, no out
+This branch ports `src/http/ngx_http_request.c`, `src/http/ngx_http_variables.c`, `src/http/modules/ngx_http_mp4_module.c`,
+`src/core/ngx_file.c` and `src/mail/ngx_mail_auth_http_module.c` to [Safe C](https://github.com/safe-c-project/safe-c). With
+ownership checking on (the default), all five compile with no errors: no use after free, no pointer outliving its pool, no out
 of bounds access outside `__unsafe` helpers. nginx's other files are unchanged, except that ngx_file.c's temp number
 globals now live in `ngx_cycle.c`.
 
@@ -46,7 +46,7 @@ The build passes `src/core` with `-iquote`, so these headers are checked as the 
 `-isystem` header has no ownership contract and could not be called.
 
 `__unsafe` functions per file: ngx_file.c 36 to 13, the mp4 module 18 to 4, auth_http 42 to 26, ngx_http_variables.c
-10 (from 197 errors; plus the arrays and offset fields its `NGX_*_OF` lines make). What is left: libc
+10 (from 197 errors; plus the arrays and offset fields its `NGX_*_OF` lines make). ngx_http_request.c 42 (from 294 errors, see below). What is left: libc
 calls with no contract, the atomic temp number, nginx's own handlers stored into event fields, the auth_http `ctx`
 ownership protocol, and fields marked `_Unchecked`.
 
@@ -70,6 +70,12 @@ Checker gaps found on the way (no compiler change made):
   the fields are read one at a time.
 - An `_Unchecked` field is stored freely, so that a value's `data` and `len` go together is kept by
   `ngx_safe_var_set`, not by the checker; only the reading side is checked.
+- A pool block may hold only numbers and `_In_pool` pointers, so a struct whose pointers are `_Static` (the
+  configuration's) or `_Unchecked` (back pointers) is refused as one, though it owns nothing: `ngx_http_connection_t`
+  and the connection's log ctx are allocated in `__unsafe` helpers.
+- A pointer reached through a field (`r->http_connection`) is not known to be in any pool, so the large header buffer
+  lists (blocks of `c->pool` linked from `hc`) and the posted and postponed request lists are changed in `__unsafe`
+  helpers.
 - Debug logging (`ngx_log_debugN`, only in a `--with-debug` build) is not converted, and with `-DNGX_DEBUG=1` the
   auth_http module has 8 errors.
 
@@ -128,15 +134,53 @@ Changes in behaviour, none visible on the wire (`test/vars.sh` compares 18 cases
 - A key marked `NGX_HTTP_VAR_NOHASH` has its length set to 0 with its data (`ngx_hash_init` skips it either way).
 - `$binary_remote_addr` aborts on an address that is neither IPv4, IPv6 nor a Unix socket (nginx read it as IPv4).
 
+## The request
+
+`ngx_http_request.c` is the HTTP/1 request lifetime: accepting a connection, reading the request line and headers
+(into large header buffers when they do not fit), finalizing, terminating and freeing a request, keep-alive,
+pipelining and lingering close. It holds CVE-2026-52011, a use after free in request finalization.
+
+What the checker proves here: every read of the header buffer is bounded by it. The parser's positions
+(`r->request_start`, `r->uri_end` and the rest) are `_Unchecked` addresses in `types/ngx_http.h`, turned into bytes
+only by `ngx_http_header_in_at`, whose result has `r->header_in`'s own bounds, so a stale position (one left from the
+line before, or from a buffer the request moved off) stops the worker instead of being read. It also proves that
+nothing in a request's pool is stored where it would outlive the pool: the large header buffers, the connection's
+buffer and its log ctx are blocks of `c->pool`, and the request's `main`, `parent`, posted and postponed lists,
+cleanups and header list are `_In_pool` blocks of `r->pool`. Handler bodies, the error log text and the request line
+parser glue are checked code.
+
+What stays trusted: the free itself. A request is the first block of its own pool, and
+`ngx_http_request_pool_free` (the one place it is freed, called from `ngx_http_free_request`) destroys that pool. The
+checker is not told that this frees `r`, so a use of `r` after `ngx_http_free_request`, or after a call that may reach
+it (`ngx_http_close_request` once `r->main->count` is 0, `ngx_http_terminate_request`, `ngx_http_finalize_request`), is
+not refused. nginx's reference count and `c->destroyed` are what keep it from one, as before; the use after free class
+of CVE-2026-52011 is therefore not closed by this port. Expressing it would need the request as an `_Owned` pointer
+passed through every handler, which nginx's event handlers (`r` stored in `c->data`, reached again from each event)
+do not allow without changing the event layer. The 42 `__unsafe` helpers are that free, the connection free, the pool
+lists above, nginx's handlers stored into event and request fields, the `void *` conf and log data, the request
+line's URI bytes (HTTP/2 and HTTP/3 point `uri_start` into a buffer of their own), and libc calls with no contract.
+
+Changes in behaviour, none visible on the wire (`test/request.sh` compares 20 cases byte for byte):
+
+- A freed buffer is marked with both of its pointers null (`start` and `end`, or `pos` and `last`), not one; nothing
+  reads the other while the mark is set.
+- A parser position past the header buffer stops the worker when it is read; nginx read on.
+- `post_action` checks its length before reading its first byte (nginx read the NUL of an empty one).
+- The keep-alive handler closes a connection with no buffer instead of following a null pointer (it cannot happen:
+  a request was read into it).
+- nginx's handlers (`ngx_http_block_reading` and the like) are stored as small wrappers that call them, so a handler
+  field holds a different address; nothing in nginx compares them.
+
 ## Run it
 
 ```sh
-safe-c/build.sh safe      # nginx with ngx_file.c, the variables, the mp4 and the auth_http modules built by safecc
+safe-c/build.sh safe      # nginx with ngx_file.c, the request, the variables, the mp4 and the auth_http modules built by safecc
 safe-c/build.sh plain     # stock clang, for comparison
-safe-c/check.sh           # the Safe C check of the four files (and ngx_safe_log.c), ownership on
+safe-c/check.sh           # the Safe C check of the five files (and ngx_safe_log.c), ownership on
 safe-c/test/compare.sh    # serve every test MP4 at several ranges from both builds and compare the bytes
 safe-c/test/mail.sh       # POP3 and SMTP logins through auth_http on both builds (or: mail.sh asan), compared byte for byte
 safe-c/test/vars.sh       # 18 requests whose X-Vars header and access log use most variables, both builds (or: vars.sh asan)
+safe-c/test/request.sh    # 20 request-lifetime cases (keep-alive, pipelining, bodies, large headers, 400/413/414, timeouts), both builds (or: request.sh asan)
 safe-c/test/safe-log.sh   # the typed log formatter against ngx_snprintf, byte for byte
 ```
 
