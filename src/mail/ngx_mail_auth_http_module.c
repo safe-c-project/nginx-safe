@@ -774,12 +774,20 @@ ngx_mail_auth_http_buf_consume(ngx_buf_t *b, size_t n)
     b->last = b->last;
 }
 
-/* the data of b ends off bytes after start; pos stays */
+/*
+ * the data of b ends off bytes after start; pos stays. Both are made from
+ * start, whose bounds are the whole buffer: a pos made from pos itself has
+ * the old pos..last as bounds, and a longer last traps
+ */
 static void
 ngx_mail_auth_http_buf_set_last(ngx_buf_t *b, size_t off)
 {
-    b->pos = b->pos;
-    b->last = b->start + off;
+    u_char  *start;
+
+    start = b->start;
+
+    b->pos = start + (b->pos - b->start);
+    b->last = start + off;
 }
 
 
