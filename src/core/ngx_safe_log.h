@@ -188,6 +188,22 @@ size_t ngx_safe_snprintf_args(u_char *__counted_by(max) buf, size_t max,
     } while (0)
 
 
+
+/*
+ * The same with a format from a table of string literals (a message id picks
+ * it): the run-time match does not need the format to be a literal, the
+ * literal is only so a format is seen where it is used.
+ */
+#define NGX_SAFE_LOG_TABLE(level, log, err, fmt, ...)                         \
+    do {                                                                      \
+        if ((log)->log_level >= (level)) {                                    \
+            NGX_SAFE_ARGS_(__VA_ARGS__);                                      \
+            ngx_safe_log_args(level, log, err, fmt, ngx_safe_args_,           \
+                              NGX_SAFE_NARGS_);                               \
+        }                                                                     \
+    } while (0)
+
+
 /* as ngx_conf_log_error: the message ends with the file and line */
 #define NGX_SAFE_CONF_LOG(level, cf, err, fmt, ...)                           \
     do {                                                                      \

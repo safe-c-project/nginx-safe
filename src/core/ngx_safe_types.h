@@ -465,6 +465,17 @@ ngx_safe_log_set_action(ngx_log_t *log, const char *_Static action)
 
 
 /*
+ * The call ngx_open_cached_file says failed: of->failed is one of nginx's *_n
+ * names, string literals
+ */
+__unsafe static inline const char *__null_terminated
+ngx_safe_open_file_failed(const ngx_open_file_info_t *of)
+{
+    return __unsafe_forge_null_terminated(const char *, of->failed);
+}
+
+
+/*
  * Events and connections. A connection's read and write events have the
  * connection as their data (ngx_get_connection sets it); only those events
  * are passed to ngx_safe_event_connection. A connection's data is whatever
@@ -506,16 +517,21 @@ name##_set(ngx_connection_t *c, T *data)                                      \
  * Module confs. r->main_conf, srv_conf and loc_conf (and a mail session's)
  * are void * arrays indexed by each module's ctx_index, holding the module's
  * own conf struct, T; at configuration time the same arrays are in cf->ctx.
+ *
+ * The module is named by its prefix (ngx_http_core for ngx_http_core_module):
+ * a module is a global that any thread may change, named only inside
+ * __unsafe, and a name passed in as a macro argument counts as outside the
+ * __unsafe function the macro makes, while one the macro pastes does not.
  */
 #ifdef _NGX_HTTP_H_INCLUDED_
 
-#define NGX_HTTP_CONF_OF(name, T, module, kind)                               \
+#define NGX_HTTP_CONF_OF(name, T, prefix, kind)                               \
                                                                               \
 __unsafe NGX_SAFE_FN T *                                                      \
 name(ngx_http_request_t *r)                                                   \
 {                                                                             \
     return ((void **__unsafe_indexable) r->kind##_conf)                       \
-               [(module).ctx_index];                                          \
+               [(prefix##_module).ctx_index];                                          \
 }                                                                             \
                                                                               \
 __unsafe NGX_SAFE_FN T *                                                      \
@@ -523,7 +539,20 @@ name##_cf(ngx_conf_t *cf)                                                     \
 {                                                                             \
     return ((void **__unsafe_indexable)                                       \
                ((ngx_http_conf_ctx_t *) cf->ctx)->kind##_conf)                \
-               [(module).ctx_index];                                          \
+               [(prefix##_module).ctx_index];                                          \
+}
+
+
+/*
+ * A location's content handler. Storing a function into a field of
+ * nginx's own struct is refused (the field's type is not known to the
+ * ownership rules); h is a function of this program, passed by name.
+ */
+__unsafe static inline void
+ngx_safe_http_set_content_handler(ngx_http_core_loc_conf_t *clcf,
+    ngx_http_handler_pt h)
+{
+    clcf->handler = h;
 }
 
 
@@ -539,13 +568,13 @@ ngx_safe_request_log(ngx_http_request_t *r)
 
 #ifdef _NGX_MAIL_H_INCLUDED_
 
-#define NGX_MAIL_CONF_OF(name, T, module, kind)                               \
+#define NGX_MAIL_CONF_OF(name, T, prefix, kind)                               \
                                                                               \
 __unsafe NGX_SAFE_FN T *                                                      \
 name(ngx_mail_session_t *s)                                                   \
 {                                                                             \
     return ((void **__unsafe_indexable) s->kind##_conf)                       \
-               [(module).ctx_index];                                          \
+               [(prefix##_module).ctx_index];                                          \
 }                                                                             \
                                                                               \
 __unsafe NGX_SAFE_FN T *                                                      \
@@ -553,7 +582,7 @@ name##_cf(ngx_conf_t *cf)                                                     \
 {                                                                             \
     return ((void **__unsafe_indexable)                                       \
                ((ngx_mail_conf_ctx_t *) cf->ctx)->kind##_conf)                \
-               [(module).ctx_index];                                          \
+               [(prefix##_module).ctx_index];                                          \
 }
 
 

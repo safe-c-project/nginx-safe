@@ -8,6 +8,8 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 #include <ngx_safe_c.h>
+#include "ngx_safe_types.h"
+#include "ngx_safe_log.h"
 
 
 #define NGX_HTTP_MP4_TRAK_ATOM     0
@@ -272,7 +274,7 @@ ngx_http_mp4_buffer_pos(const ngx_http_mp4_file_t *mp4)
     ((u_char *) (p))[7] = (u_char)             (n)
 
 #define ngx_mp4_last_trak(mp4)                                                \
-    ngx_http_mp4_trak_at(mp4, mp4->trak.nelts - 1)
+    ngx_http_mp4_traks_at(&mp4->trak, mp4->trak.nelts - 1)
 
 /*
  * Safe C: appends link cl after link last, where nginx keeps a pointer to the
@@ -385,7 +387,7 @@ static ngx_int_t ngx_http_mp4_update_co64_atom(const ngx_http_mp4_file_t *mp4,
 static void ngx_http_mp4_adjust_co64_atom(const ngx_http_mp4_file_t *mp4,
     ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, off_t adjustment);
 
-__unsafe static char *_Nullable ngx_http_mp4(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+static char *_Nullable ngx_http_mp4(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 static void *_Nullable ngx_http_mp4_create_conf(ngx_conf_t *cf);
 static char *_Nullable ngx_http_mp4_merge_conf(ngx_conf_t *cf, void *parent, void *child);
 
@@ -395,43 +397,19 @@ static char *_Nullable ngx_http_mp4_merge_conf(ngx_conf_t *cf, void *parent, voi
 
 /*
  * Safe C: nginx hands the module its configuration and its traks array
- * as void * or as pointers without a length. These small
- * __unsafe functions are the only places that convert them; each is listed
- * in safe-c/PORT.md.
+ * as void * or as pointers without a length; the typed forms in
+ * ngx_safe_types.h convert them. What is left for this file is in the small
+ * __unsafe functions below, each with the reason.
  */
 
-/* r->loc_conf is a void ** indexed by each module's ctx_index */
-__unsafe static ngx_http_core_loc_conf_t *
-ngx_http_mp4_core_loc_conf(ngx_http_request_t *r)
-{
-    return ((void **__unsafe_indexable) r->loc_conf)[ngx_http_core_module.ctx_index];
-}
+NGX_HTTP_CONF_OF(ngx_http_mp4_core_loc_conf, ngx_http_core_loc_conf_t,
+                 ngx_http_core, loc)
+NGX_HTTP_CONF_OF(ngx_http_mp4_loc_conf, ngx_http_mp4_conf_t,
+                 ngx_http_mp4, loc)
 
+/* mp4->trak is an array of ngx_http_mp4_trak_t */
+NGX_ARRAY_OF(ngx_http_mp4_traks, ngx_http_mp4_trak_t)
 
-__unsafe static ngx_http_mp4_conf_t *
-ngx_http_mp4_loc_conf(ngx_http_request_t *r)
-{
-    return ((void **__unsafe_indexable) r->loc_conf)[ngx_http_mp4_module.ctx_index];
-}
-
-
-/*
- * nginx keeps the connection, and its log, alive for the whole request.
- * __unsafe is for the ownership rules (connection is a library struct pointer
- * with no rule); with ownership off nothing else needs it.
- */
-#ifdef __SAFE_C__
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunused-unsafe"
-#endif
-__unsafe static ngx_log_t *
-ngx_http_mp4_connection_log(ngx_http_request_t *r)
-{
-    return r->connection->log;
-}
-#ifdef __SAFE_C__
-#pragma clang diagnostic pop
-#endif
 
 
 /*
@@ -493,33 +471,6 @@ ngx_http_mp4_directio_on(ngx_fd_t fd)
 #endif
 
 
-/*
- * data is counted by len, so bounds safety needs both stored; shrinking keeps
- * the same pointer, so no owner moves. A longer len is ignored.
- */
-#ifdef __SAFE_C__
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunused-unsafe"
-#endif
-__unsafe static void
-ngx_http_mp4_str_shrink(ngx_str_t *s, size_t len)
-{
-    if (len <= s->len) {
-        s->len = len;
-        s->data = s->data;
-    }
-}
-#ifdef __SAFE_C__
-#pragma clang diagnostic pop
-#endif
-
-
-/* the log keeps action as char *, but only reads it */
-__unsafe static void
-ngx_http_mp4_log_action(ngx_log_t *log, const char *action)
-{
-    log->action = __unsafe_forge_single(char *, action);
-}
 
 
 /* mp4 and its buffer are pool memory; the caller does not use them after */
@@ -535,9 +486,8 @@ ngx_http_mp4_free(ngx_http_request_t *r, ngx_http_mp4_file_t *mp4)
 
 
 /*
- * ngx_log_error is variadic and reads its arguments by nginx's own format
- * codes, so checked code never passes it a format: it passes a message id, and
- * the helper picks the format, whose conversions match the arguments it adds.
+ * The messages, by ngx_safe_log.h: most pass a message id, which picks a
+ * format from a table, and the tags say what each argument is.
  */
 
 /* formats with one %s: the file name */
@@ -612,17 +562,11 @@ typedef enum {
 } ngx_http_mp4_size_msg_e;
 
 
-/* __unsafe is for the ownership rules; with ownership off (build.sh) nothing else
-   in these bodies needs it, so -Wunused-unsafe would fire */
-#ifdef __SAFE_C__
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunused-unsafe"
-#endif
 
-__unsafe static void
+static void
 ngx_http_mp4_log_name(const ngx_http_mp4_file_t *mp4, ngx_http_mp4_msg_e msg)
 {
-    static const char *const  fmt[NGX_HTTP_MP4_NMSG] = {
+    static const char *__null_terminated const  fmt[NGX_HTTP_MP4_NMSG] = {
         [NGX_HTTP_MP4_MSG_NO_TRAK] =
             "no mp4 trak atoms were found in \"%s\"",
         [NGX_HTTP_MP4_MSG_NO_MDAT] =
@@ -742,16 +686,16 @@ ngx_http_mp4_log_name(const ngx_http_mp4_file_t *mp4, ngx_http_mp4_msg_e msg)
         return;
     }
 
-    ngx_log_error(NGX_LOG_ERR, mp4->file->log, 0, fmt[msg],
-                  mp4->file->name.data);
+    NGX_SAFE_LOG_TABLE(NGX_LOG_ERR, mp4->file->log, 0, fmt[msg],
+                       NGX_SAFE_CSTR(ngx_safe_cstr(mp4->file->name.data)));
 }
 
 
-__unsafe static void
+static void
 ngx_http_mp4_log_name_size(const ngx_http_mp4_file_t *mp4,
     ngx_http_mp4_size_msg_e msg, uint64_t size)
 {
-    static const char *const  fmt[NGX_HTTP_MP4_NSIZE_MSG] = {
+    static const char *__null_terminated const  fmt[NGX_HTTP_MP4_NSIZE_MSG] = {
         [NGX_HTTP_MP4_MSG_ATOM_TOO_SMALL] =
             "\"%s\" mp4 atom is too small:%uL",
         [NGX_HTTP_MP4_MSG_ATOM_TOO_LARGE] =
@@ -767,50 +711,51 @@ ngx_http_mp4_log_name_size(const ngx_http_mp4_file_t *mp4,
         return;
     }
 
-    ngx_log_error(NGX_LOG_ERR, mp4->file->log, 0, fmt[msg],
-                  mp4->file->name.data, size);
+    NGX_SAFE_LOG_TABLE(NGX_LOG_ERR, mp4->file->log, 0, fmt[msg],
+                       NGX_SAFE_CSTR(ngx_safe_cstr(mp4->file->name.data)),
+                       NGX_SAFE_UINT64(size));
 }
 
 
-__unsafe static void
+static void
 ngx_http_mp4_log_stsc_time(const ngx_http_mp4_file_t *mp4, ngx_uint_t start)
 {
-    ngx_log_error(NGX_LOG_ERR, mp4->file->log, 0,
-                  "%s time is out mp4 stsc chunks in \"%s\"",
-                  start ? "start" : "end", mp4->file->name.data);
+    NGX_SAFE_LOG(NGX_LOG_ERR, mp4->file->log, 0,
+                 "%s time is out mp4 stsc chunks in \"%s\"",
+                 NGX_SAFE_CSTR(start ? "start" : "end"),
+                 NGX_SAFE_CSTR(ngx_safe_cstr(mp4->file->name.data)));
 }
 
 
-__unsafe static void
+static void
 ngx_http_mp4_log_short_read(const ngx_http_mp4_file_t *mp4, ssize_t n)
 {
-    ngx_log_error(NGX_LOG_CRIT, mp4->file->log, 0,
-                  ngx_read_file_n " read only %z of %z from \"%s\"",
-                  n, mp4->buffer_size, mp4->file->name.data);
+    NGX_SAFE_LOG(NGX_LOG_CRIT, mp4->file->log, 0,
+                 ngx_read_file_n " read only %z of %z from \"%s\"",
+                 NGX_SAFE_SSIZE(n), NGX_SAFE_SSIZE(mp4->buffer_size),
+                 NGX_SAFE_CSTR(ngx_safe_cstr(mp4->file->name.data)));
 }
 
 
 /* of->failed names the call that failed */
-__unsafe static void
+static void
 ngx_http_mp4_log_open_failed(ngx_log_t *log, ngx_uint_t level,
     const ngx_open_file_info_t *of, const ngx_str_t *path)
 {
-    ngx_log_error(level, log, of->err,
-                  "%s \"%s\" failed", of->failed, path->data);
+    NGX_SAFE_LOG(level, log, of->err, "%s \"%s\" failed",
+                 NGX_SAFE_CSTR(ngx_safe_open_file_failed(of)),
+                 NGX_SAFE_CSTR(ngx_safe_cstr(path->data)));
 }
 
 
-__unsafe static void
+static void
 ngx_http_mp4_log_directio_failed(ngx_log_t *log, ngx_err_t err,
     const ngx_str_t *path)
 {
-    ngx_log_error(NGX_LOG_ALERT, log, err,
-                  ngx_directio_on_n " \"%s\" failed", path->data);
+    NGX_SAFE_LOG(NGX_LOG_ALERT, log, err, ngx_directio_on_n " \"%s\" failed",
+                 NGX_SAFE_CSTR(ngx_safe_cstr(path->data)));
 }
 
-#ifdef __SAFE_C__
-#pragma clang diagnostic pop
-#endif
 
 
 /* mp4->trak is an ngx_array_t of ngx_http_mp4_trak_t, first stored in mp4->traks */
@@ -826,24 +771,6 @@ ngx_http_mp4_trak_init(ngx_http_mp4_file_t *mp4)
     mp4->trak.pool = mp4->request->pool;
 }
 
-
-__unsafe static ngx_http_mp4_trak_t *_Nullable
-ngx_http_mp4_trak_push(ngx_http_mp4_file_t *mp4)
-{
-    return ngx_array_push(&mp4->trak);
-}
-
-
-__unsafe static ngx_http_mp4_trak_t *_In_pool_of(mp4)
-ngx_http_mp4_trak_at(const ngx_http_mp4_file_t *mp4, ngx_uint_t i)
-{
-    if (i >= mp4->trak.nelts) {
-        __builtin_trap();
-    }
-
-    return __unsafe_forge_single(ngx_http_mp4_trak_t *,
-               &((ngx_http_mp4_trak_t *__unsafe_indexable) mp4->trak.elts)[i]);
-}
 
 
 static const ngx_http_mp4_atom_handler_t  ngx_http_mp4_atoms[] = {
@@ -973,9 +900,9 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    log = ngx_http_mp4_connection_log(r);
+    log = ngx_safe_request_log(r);
 
-    ngx_http_mp4_str_shrink(&path, last - path.data);
+    ngx_safe_str_shrink(&path, last - path.data);
 
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
                    "http mp4 filename: \"%V\"", &path);
@@ -1062,7 +989,7 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
         /* Safe C: the file is its own block of r->pool, as a library struct
            with pointers of its own may not sit inside a pool struct */
         file = ngx_http_mp4_file_open(r->pool, of.fd, &path,
-                                      ngx_http_mp4_connection_log(r), 0);
+                                      ngx_safe_request_log(r), 0);
         if (file == NULL) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
@@ -1105,7 +1032,7 @@ ngx_http_mp4_send(ngx_http_request_t *r, ngx_http_core_loc_conf_t *clcf,
 {
     ngx_int_t  rc;
 
-    ngx_http_mp4_log_action(log, "sending mp4 to client");
+    ngx_safe_log_set_action(log, "sending mp4 to client");
 
     if (clcf->directio <= of->size) {
 
@@ -1309,7 +1236,7 @@ ngx_http_mp4_process(ngx_http_mp4_file_t *mp4)
     start_offset = mp4->end;
     end_offset = 0;
     for (i = 0; i < mp4->trak.nelts; i++) {
-        trak = ngx_http_mp4_trak_at(mp4, i);
+        trak = ngx_http_mp4_traks_at(&mp4->trak, i);
 
         if (ngx_http_mp4_update_stts_atom(mp4, trak) != NGX_OK) {
             return NGX_ERROR;
@@ -1394,7 +1321,7 @@ ngx_http_mp4_process(ngx_http_mp4_file_t *mp4)
                    "mp4 adjustment:%O", adjustment);
 
     for (i = 0; i < mp4->trak.nelts; i++) {
-        trak = ngx_http_mp4_trak_at(mp4, i);
+        trak = ngx_http_mp4_traks_at(&mp4->trak, i);
         if (trak->out[NGX_HTTP_MP4_CO64_DATA].buf) {
             ngx_http_mp4_adjust_co64_atom(mp4, trak, adjustment);
         } else {
@@ -1962,7 +1889,7 @@ ngx_http_mp4_read_trak_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 trak atom");
 
-    trak = ngx_http_mp4_trak_push(mp4);
+    trak = ngx_http_mp4_traks_push(&mp4->trak);
     if (trak == NULL) {
         return NGX_ERROR;
     }
@@ -4423,16 +4350,13 @@ ngx_http_mp4_adjust_co64_atom(const ngx_http_mp4_file_t *mp4,
 }
 
 
-/* Safe C: cf->ctx is a void * to the http conf context */
-__unsafe static char *_Nullable
+static char *_Nullable
 ngx_http_mp4(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
-    ngx_http_core_loc_conf_t  *__single clcf;
-    void                     **__unsafe_indexable loc_conf;
+    ngx_http_core_loc_conf_t  *clcf;
 
-    loc_conf = ((ngx_http_conf_ctx_t *) cf->ctx)->loc_conf;
-    clcf = loc_conf[ngx_http_core_module.ctx_index];
-    clcf->handler = ngx_http_mp4_handler;
+    clcf = ngx_http_mp4_core_loc_conf_cf(cf);
+    ngx_safe_http_set_content_handler(clcf, ngx_http_mp4_handler);
 
     return NGX_CONF_OK;
 }
