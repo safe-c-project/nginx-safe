@@ -410,6 +410,25 @@ ngx_http_mp4_loc_conf(ngx_http_request_t *r)
 }
 
 
+/*
+ * nginx keeps the connection, and its log, alive for the whole request.
+ * __unsafe is for the ownership rules (connection is a library struct pointer
+ * with no rule); with ownership off nothing else needs it.
+ */
+#ifdef __SAFE_C__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-unsafe"
+#endif
+__unsafe static ngx_log_t *
+ngx_http_mp4_connection_log(ngx_http_request_t *r)
+{
+    return r->connection->log;
+}
+#ifdef __SAFE_C__
+#pragma clang diagnostic pop
+#endif
+
+
 /* the log keeps action as char *, but only reads it */
 __unsafe static void
 ngx_http_mp4_log_action(ngx_log_t *log, const char *action)
@@ -808,7 +827,7 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    log = r->connection->log;
+    log = ngx_http_mp4_connection_log(r);
 
     /* Safe C: data is counted by len, so both are set; len only shrinks here */
     path.len = last - path.data;
@@ -932,7 +951,7 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
         mp4->file = file;
         mp4->file->fd = of.fd;
         mp4->file->name = path;
-        mp4->file->log = r->connection->log;
+        mp4->file->log = ngx_http_mp4_connection_log(r);
         mp4->end = of.size;
         mp4->start = (ngx_uint_t) start;
         mp4->length = length;
