@@ -42,6 +42,13 @@ static ngx_int_t ngx_mail_proxy_send_proxy_protocol(ngx_connection_t *c);
 static ngx_int_t ngx_mail_proxy_read_response(ngx_mail_session_t *s,
     ngx_uint_t state);
 static void ngx_mail_proxy_handler(ngx_event_t *ev);
+static ngx_connection_t *ngx_mail_proxy_side(ngx_connection_t *client,
+    ngx_uint_t upstream);
+static void ngx_mail_proxy_peer_error(ngx_event_t *ev);
+static void ngx_mail_proxy_upstream_handler(ngx_event_t *ev);
+static void ngx_mail_proxy_relay(ngx_connection_t *client,
+    ngx_uint_t upstream, ngx_uint_t write, ngx_uint_t timedout,
+    ngx_uint_t close);
 static void ngx_mail_proxy_upstream_error(ngx_connection_t *c);
 static void ngx_mail_proxy_internal_server_error(ngx_connection_t *c);
 static void ngx_mail_proxy_close_session(ngx_connection_t *c);
@@ -160,9 +167,11 @@ ngx_mail_proxy_ctx_alloc(ngx_connection_t *c)
 }
 
 
-/* s->proxy is _Unchecked: set once, to a block of the same pool as s */
+/* s->proxy is _Unchecked: set once, to a block of the same pool as s (p is
+   _Unchecked too: the store is not followed, and p is a block of s's pool) */
 static void
-ngx_mail_proxy_set_ctx(ngx_mail_session_t *s, ngx_mail_proxy_ctx_t *p)
+ngx_mail_proxy_set_ctx(ngx_mail_session_t *s,
+    ngx_mail_proxy_ctx_t *_Unchecked p)
 {
     s->proxy = p;
 }
@@ -187,7 +196,7 @@ ngx_mail_proxy_ctx(const ngx_mail_session_t *s)
 /* the upstream connection, open from ngx_event_connect_peer until
    ngx_mail_proxy_close_upstream takes it */
 static ngx_connection_t *
-ngx_mail_proxy_upstream(ngx_mail_proxy_ctx_t *p)
+ngx_mail_proxy_upstream(const ngx_mail_proxy_ctx_t *p)
 {
     if (p->upstream.connection == NULL) {
         ngx_abort();
@@ -198,28 +207,35 @@ ngx_mail_proxy_upstream(ngx_mail_proxy_ctx_t *p)
 
 
 /*
- * peer keeps pointers into addr (the auth_http response's address, a block
- * of the client's pool) and ngx_event_get_peer, whose address is taken from
- * nginx's header
+ * The session's upstream peer keeps pointers into addr (the auth_http
+ * response's address, a block of the client's pool) and ngx_event_get_peer,
+ * whose address is taken from nginx's header. It is found from c (its
+ * proxy state is a block of c's session) so no borrow of c comes with it.
  */
 __unsafe static void
-ngx_mail_proxy_peer_init(ngx_peer_connection_t *peer, ngx_addr_t *addr,
-    ngx_log_t *log)
+ngx_mail_proxy_peer_init(ngx_connection_t *c, ngx_addr_t *addr)
 {
+    ngx_peer_connection_t  *peer;
+
+    peer = &((ngx_mail_session_t *) c->data)->proxy->upstream;
+
     peer->sockaddr = addr->sockaddr;
     peer->socklen = addr->socklen;
     peer->name = &addr->name;
     peer->get = ngx_event_get_peer;
-    peer->log = log;
+    peer->log = c->log;
     peer->log_error = NGX_ERROR_ERR;
 }
 
 
-/* the buffer is a block of the client's pool, as the proxy state is */
+/* the buffer is a block of the client's pool, as the proxy state is; the
+   state is found from c (c is const as for ngx_mail_pnalloc) */
 __unsafe static ngx_int_t
-ngx_mail_proxy_buffer_create(ngx_mail_proxy_ctx_t *p, ngx_connection_t *c,
-    size_t size)
+ngx_mail_proxy_buffer_create(const ngx_connection_t *c, size_t size)
 {
+    ngx_mail_proxy_ctx_t  *p;
+
+    p = ((ngx_mail_session_t *) c->data)->proxy;
     p->buffer = ngx_create_temp_buf(c->pool, size);
     if (p->buffer == NULL) {
         return NGX_ERROR;
@@ -327,9 +343,14 @@ ngx_mail_proxy_init(ngx_connection_t *c, ngx_addr_t *peer)
         return;
     }
 
+    s = ngx_mail_session(c);
     ngx_mail_proxy_set_ctx(s, p);
 
-    ngx_mail_proxy_peer_init(&p->upstream, peer, c->log);
+    ngx_mail_proxy_peer_init(c, peer);
+
+    /* peer_init changed the session */
+    s = ngx_mail_session(c);
+    p = ngx_mail_proxy_ctx(s);
 
     rc = ngx_event_connect_peer(&p->upstream);
 
@@ -340,16 +361,17 @@ ngx_mail_proxy_init(ngx_connection_t *c, ngx_addr_t *peer)
 
     u = ngx_mail_proxy_upstream(p);
 
+    cscf = ngx_mail_core_srv_conf(ngx_mail_session(c));
     ngx_safe_add_timer(u->read, cscf->timeout);
 
-    ngx_mail_peer_attach(u, c);
+    ngx_mail_peer_attach(u, c, NULL);
 
     ngx_mail_set_event_handler(c->read, ngx_mail_proxy_block_read);
     ngx_mail_set_event_handler(u->write, ngx_mail_proxy_write_handler);
 
     pcf = ngx_mail_proxy_conf(s);
 
-    if (ngx_mail_proxy_buffer_create(p, c, pcf->buffer_size)
+    if (ngx_mail_proxy_buffer_create(c, pcf->buffer_size)
         != NGX_OK)
     {
         ngx_mail_proxy_internal_server_error(c);
@@ -397,6 +419,8 @@ ngx_mail_proxy_block_read(ngx_event_t *rev)
                        "mail proxy block read");
 
     if (ngx_handle_read_event(rev, 0) != NGX_OK) {
+        /* the event call ended the borrow of c */
+        c = ngx_safe_event_connection(rev);
         ngx_mail_proxy_close_session(c);
     }
 }
@@ -407,24 +431,32 @@ ngx_mail_proxy_block_read(ngx_event_t *rev)
  * in: from here ngx_mail_proxy_handler moves bytes both ways.
  */
 static void
-ngx_mail_proxy_start(ngx_connection_t *c, ngx_connection_t *u)
+ngx_mail_proxy_start(ngx_connection_t *c)
 {
+    ngx_connection_t       *u;
     ngx_mail_session_t     *s;
     ngx_mail_proxy_conf_t  *pcf;
 
     s = ngx_mail_session(c);
+    u = ngx_mail_proxy_upstream(ngx_mail_proxy_ctx(s));
 
     ngx_mail_set_event_handler(c->read, ngx_mail_proxy_handler);
     ngx_mail_set_event_handler(c->write, ngx_mail_proxy_handler);
-    ngx_mail_set_event_handler(u->read, ngx_mail_proxy_handler);
-    ngx_mail_set_event_handler(u->write, ngx_mail_proxy_handler);
+    ngx_mail_set_event_handler(u->read, ngx_mail_proxy_upstream_handler);
+    ngx_mail_set_event_handler(u->write, ngx_mail_proxy_upstream_handler);
 
     pcf = ngx_mail_proxy_conf(s);
     ngx_safe_add_timer(c->read, pcf->timeout);
+
+    /* each timer call ends the borrows of c's session, u among them */
+    u = ngx_mail_proxy_side(c, 1);
     ngx_safe_del_timer(u->read);
+    u = ngx_mail_proxy_side(c, 1);
 
     ngx_mail_proxy_clear_action(u->log);
     NGX_SAFE_LOG(NGX_LOG_INFO, u->log, 0, "client logged in");
+
+    s = ngx_mail_session(c);
 
     if (s->buffer->pos < s->buffer->last || c->read->ready) {
         ngx_safe_post_event(u->write);
@@ -439,9 +471,12 @@ ngx_mail_proxy_start(ngx_connection_t *c, ngx_connection_t *u)
  * its reply in an empty buffer.
  */
 static void
-ngx_mail_proxy_send_line(ngx_connection_t *c, ngx_connection_t *u,
-    ngx_str_t *line)
+ngx_mail_proxy_send_line(ngx_connection_t *c, ngx_str_t *line)
 {
+    ngx_connection_t  *u;
+
+    u = ngx_mail_proxy_side(c, 1);
+
     if (ngx_safe_connection_send(u, line->data, line->len)
         < (ssize_t) line->len)
     {
@@ -476,17 +511,21 @@ ngx_mail_proxy_pop3_handler(ngx_event_t *rev)
 
     u = ngx_safe_event_connection(rev);
 
+    c = ngx_mail_peer_client(u);
+    if (c == NULL) {
+        ngx_mail_peer_close_orphan(u);
+        return;
+    }
+
     NGX_SAFE_LOG_DEBUG(NGX_LOG_DEBUG_MAIL, u->log, 0,
                        "mail proxy pop3 auth handler");
-
-    c = ngx_mail_peer_client(u);
     s = ngx_mail_session(c);
 
     if (rev->timedout) {
         NGX_SAFE_LOG(NGX_LOG_INFO, u->log, NGX_ETIMEDOUT,
                      "upstream timed out");
         u->timedout = 1;
-        ngx_mail_proxy_internal_server_error(c);
+        ngx_mail_proxy_peer_error(rev);
         return;
     }
 
@@ -495,7 +534,7 @@ ngx_mail_proxy_pop3_handler(ngx_event_t *rev)
                            "mail proxy pop3 busy");
 
         if (ngx_handle_read_event(u->read, 0) != NGX_OK) {
-            ngx_mail_proxy_internal_server_error(c);
+            ngx_mail_proxy_peer_error(rev);
             return;
         }
 
@@ -506,7 +545,7 @@ ngx_mail_proxy_pop3_handler(ngx_event_t *rev)
 
     if (rc == NGX_AGAIN) {
         if (ngx_handle_read_event(u->read, 0) != NGX_OK) {
-            ngx_mail_proxy_internal_server_error(c);
+            ngx_mail_proxy_peer_error(rev);
             return;
         }
 
@@ -527,9 +566,9 @@ ngx_mail_proxy_pop3_handler(ngx_event_t *rev)
         ngx_safe_log_set_action(c->log, "sending user name to upstream");
 
         len = sizeof("USER ")  - 1 + s->login.len + 2;
-        data = ngx_pnalloc(c->pool, len);
+        data = ngx_mail_pnalloc(c, len);
         if (data == NULL) {
-            ngx_mail_proxy_internal_server_error(c);
+            ngx_mail_proxy_peer_error(rev);
             return;
         }
 
@@ -549,9 +588,9 @@ ngx_mail_proxy_pop3_handler(ngx_event_t *rev)
         ngx_safe_log_set_action(c->log, "sending password to upstream");
 
         len = sizeof("PASS ")  - 1 + s->passwd.len + 2;
-        data = ngx_pnalloc(c->pool, len);
+        data = ngx_mail_pnalloc(c, len);
         if (data == NULL) {
-            ngx_mail_proxy_internal_server_error(c);
+            ngx_mail_proxy_peer_error(rev);
             return;
         }
 
@@ -565,7 +604,7 @@ ngx_mail_proxy_pop3_handler(ngx_event_t *rev)
         break;
 
     case ngx_pop3_passwd:
-        ngx_mail_proxy_start(c, u);
+        ngx_mail_proxy_start(c);
         return;
 
     default:
@@ -574,7 +613,7 @@ ngx_mail_proxy_pop3_handler(ngx_event_t *rev)
         break;
     }
 
-    ngx_mail_proxy_send_line(c, u, &line);
+    ngx_mail_proxy_send_line(c, &line);
 }
 
 
@@ -591,17 +630,21 @@ ngx_mail_proxy_imap_handler(ngx_event_t *rev)
 
     u = ngx_safe_event_connection(rev);
 
+    c = ngx_mail_peer_client(u);
+    if (c == NULL) {
+        ngx_mail_peer_close_orphan(u);
+        return;
+    }
+
     NGX_SAFE_LOG_DEBUG(NGX_LOG_DEBUG_MAIL, u->log, 0,
                        "mail proxy imap auth handler");
-
-    c = ngx_mail_peer_client(u);
     s = ngx_mail_session(c);
 
     if (rev->timedout) {
         NGX_SAFE_LOG(NGX_LOG_INFO, u->log, NGX_ETIMEDOUT,
                      "upstream timed out");
         u->timedout = 1;
-        ngx_mail_proxy_internal_server_error(c);
+        ngx_mail_proxy_peer_error(rev);
         return;
     }
 
@@ -610,7 +653,7 @@ ngx_mail_proxy_imap_handler(ngx_event_t *rev)
                            "mail proxy imap busy");
 
         if (ngx_handle_read_event(u->read, 0) != NGX_OK) {
-            ngx_mail_proxy_internal_server_error(c);
+            ngx_mail_proxy_peer_error(rev);
             return;
         }
 
@@ -621,7 +664,7 @@ ngx_mail_proxy_imap_handler(ngx_event_t *rev)
 
     if (rc == NGX_AGAIN) {
         if (ngx_handle_read_event(u->read, 0) != NGX_OK) {
-            ngx_mail_proxy_internal_server_error(c);
+            ngx_mail_proxy_peer_error(rev);
             return;
         }
 
@@ -643,9 +686,9 @@ ngx_mail_proxy_imap_handler(ngx_event_t *rev)
 
         len = s->tag.len + sizeof("LOGIN ") - 1
               + 1 + NGX_SIZE_T_LEN + 1 + 2;
-        data = ngx_pnalloc(c->pool, len);
+        data = ngx_mail_pnalloc(c, len);
         if (data == NULL) {
-            ngx_mail_proxy_internal_server_error(c);
+            ngx_mail_proxy_peer_error(rev);
             return;
         }
 
@@ -663,9 +706,9 @@ ngx_mail_proxy_imap_handler(ngx_event_t *rev)
         ngx_safe_log_set_action(c->log, "sending user name to upstream");
 
         len = s->login.len + 1 + 1 + NGX_SIZE_T_LEN + 1 + 2;
-        data = ngx_pnalloc(c->pool, len);
+        data = ngx_mail_pnalloc(c, len);
         if (data == NULL) {
-            ngx_mail_proxy_internal_server_error(c);
+            ngx_mail_proxy_peer_error(rev);
             return;
         }
 
@@ -684,9 +727,9 @@ ngx_mail_proxy_imap_handler(ngx_event_t *rev)
         ngx_safe_log_set_action(c->log, "sending password to upstream");
 
         len = s->passwd.len + 2;
-        data = ngx_pnalloc(c->pool, len);
+        data = ngx_mail_pnalloc(c, len);
         if (data == NULL) {
-            ngx_mail_proxy_internal_server_error(c);
+            ngx_mail_proxy_peer_error(rev);
             return;
         }
 
@@ -699,7 +742,7 @@ ngx_mail_proxy_imap_handler(ngx_event_t *rev)
         break;
 
     case ngx_imap_passwd:
-        ngx_mail_proxy_start(c, u);
+        ngx_mail_proxy_start(c);
         return;
 
     default:
@@ -708,7 +751,7 @@ ngx_mail_proxy_imap_handler(ngx_event_t *rev)
         break;
     }
 
-    ngx_mail_proxy_send_line(c, u, &line);
+    ngx_mail_proxy_send_line(c, &line);
 }
 
 
@@ -729,17 +772,21 @@ ngx_mail_proxy_smtp_handler(ngx_event_t *rev)
 
     u = ngx_safe_event_connection(rev);
 
+    c = ngx_mail_peer_client(u);
+    if (c == NULL) {
+        ngx_mail_peer_close_orphan(u);
+        return;
+    }
+
     NGX_SAFE_LOG_DEBUG(NGX_LOG_DEBUG_MAIL, u->log, 0,
                        "mail proxy smtp auth handler");
-
-    c = ngx_mail_peer_client(u);
     s = ngx_mail_session(c);
 
     if (rev->timedout) {
         NGX_SAFE_LOG(NGX_LOG_INFO, u->log, NGX_ETIMEDOUT,
                      "upstream timed out");
         u->timedout = 1;
-        ngx_mail_proxy_internal_server_error(c);
+        ngx_mail_proxy_peer_error(rev);
         return;
     }
 
@@ -748,7 +795,7 @@ ngx_mail_proxy_smtp_handler(ngx_event_t *rev)
                            "mail proxy smtp busy");
 
         if (ngx_handle_read_event(u->read, 0) != NGX_OK) {
-            ngx_mail_proxy_internal_server_error(c);
+            ngx_mail_proxy_peer_error(rev);
             return;
         }
 
@@ -759,7 +806,7 @@ ngx_mail_proxy_smtp_handler(ngx_event_t *rev)
 
     if (rc == NGX_AGAIN) {
         if (ngx_handle_read_event(u->read, 0) != NGX_OK) {
-            ngx_mail_proxy_internal_server_error(c);
+            ngx_mail_proxy_peer_error(rev);
             return;
         }
 
@@ -782,9 +829,9 @@ ngx_mail_proxy_smtp_handler(ngx_event_t *rev)
         cscf = ngx_mail_core_srv_conf(s);
 
         len = sizeof("HELO ")  - 1 + cscf->server_name.len + 2;
-        data = ngx_pnalloc(c->pool, len);
+        data = ngx_mail_pnalloc(c, len);
         if (data == NULL) {
-            ngx_mail_proxy_internal_server_error(c);
+            ngx_mail_proxy_peer_error(rev);
             return;
         }
 
@@ -838,9 +885,9 @@ ngx_mail_proxy_smtp_handler(ngx_event_t *rev)
         }
 #endif
 
-        data = ngx_pnalloc(c->pool, len);
+        data = ngx_mail_pnalloc(c, len);
         if (data == NULL) {
-            ngx_mail_proxy_internal_server_error(c);
+            ngx_mail_proxy_peer_error(rev);
             return;
         }
 
@@ -905,9 +952,9 @@ ngx_mail_proxy_smtp_handler(ngx_event_t *rev)
 
         len = sizeof("HELO " CRLF) - 1 + s->smtp_helo.len;
 
-        data = ngx_pnalloc(c->pool, len);
+        data = ngx_mail_pnalloc(c, len);
         if (data == NULL) {
-            ngx_mail_proxy_internal_server_error(c);
+            ngx_mail_proxy_peer_error(rev);
             return;
         }
 
@@ -945,14 +992,14 @@ ngx_mail_proxy_smtp_handler(ngx_event_t *rev)
 
         if (s->passwd.data == NULL) {
             NGX_SAFE_LOG(NGX_LOG_ERR, c->log, 0, "no password available");
-            ngx_mail_proxy_internal_server_error(c);
+            ngx_mail_proxy_peer_error(rev);
             return;
         }
 
         alen = 1 + s->login.len + 1 + s->passwd.len;
-        adata = ngx_pnalloc(c->pool, alen);
+        adata = ngx_mail_pnalloc(c, alen);
         if (adata == NULL) {
-            ngx_mail_proxy_internal_server_error(c);
+            ngx_mail_proxy_peer_error(rev);
             return;
         }
 
@@ -968,9 +1015,9 @@ ngx_mail_proxy_smtp_handler(ngx_event_t *rev)
         elen = ngx_base64_encoded_length(auth.len);
         len = sizeof("AUTH PLAIN " CRLF) - 1 + elen;
 
-        data = ngx_pnalloc(c->pool, len);
+        data = ngx_mail_pnalloc(c, len);
         if (data == NULL) {
-            ngx_mail_proxy_internal_server_error(c);
+            ngx_mail_proxy_peer_error(rev);
             return;
         }
 
@@ -998,9 +1045,9 @@ ngx_mail_proxy_smtp_handler(ngx_event_t *rev)
         ngx_safe_log_set_action(c->log, "sending MAIL FROM to upstream");
 
         len = s->smtp_from.len + sizeof(CRLF) - 1;
-        data = ngx_pnalloc(c->pool, len);
+        data = ngx_mail_pnalloc(c, len);
         if (data == NULL) {
-            ngx_mail_proxy_internal_server_error(c);
+            ngx_mail_proxy_peer_error(rev);
             return;
         }
 
@@ -1020,9 +1067,9 @@ ngx_mail_proxy_smtp_handler(ngx_event_t *rev)
         ngx_safe_log_set_action(c->log, "sending RCPT TO to upstream");
 
         len = s->smtp_to.len + sizeof(CRLF) - 1;
-        data = ngx_pnalloc(c->pool, len);
+        data = ngx_mail_pnalloc(c, len);
         if (data == NULL) {
-            ngx_mail_proxy_internal_server_error(c);
+            ngx_mail_proxy_peer_error(rev);
             return;
         }
 
@@ -1052,7 +1099,7 @@ ngx_mail_proxy_smtp_handler(ngx_event_t *rev)
                                   sizeof(ngx_mail_proxy_smtp_auth_ok) - 1);
         }
 
-        ngx_mail_proxy_start(c, u);
+        ngx_mail_proxy_start(c);
         return;
 
     default:
@@ -1061,7 +1108,7 @@ ngx_mail_proxy_smtp_handler(ngx_event_t *rev)
         break;
     }
 
-    ngx_mail_proxy_send_line(c, u, &line);
+    ngx_mail_proxy_send_line(c, &line);
 }
 
 
@@ -1072,10 +1119,14 @@ ngx_mail_proxy_write_handler(ngx_event_t *wev)
 
     u = ngx_safe_event_connection(wev);
 
+    c = ngx_mail_peer_client(u);
+    if (c == NULL) {
+        ngx_mail_peer_close_orphan(u);
+        return;
+    }
+
     NGX_SAFE_LOG_DEBUG(NGX_LOG_DEBUG_MAIL, u->log, 0,
                        "mail proxy write handler");
-
-    c = ngx_mail_peer_client(u);
 
     if (ngx_mail_proxy_ctx(ngx_mail_session(c))->proxy_protocol) {
         if (ngx_mail_proxy_send_proxy_protocol(c) != NGX_OK) {
@@ -1086,9 +1137,11 @@ ngx_mail_proxy_write_handler(ngx_event_t *wev)
     }
 
     if (ngx_handle_write_event(wev, 0) != NGX_OK) {
-        ngx_mail_proxy_internal_server_error(c);
+        ngx_mail_proxy_peer_error(wev);
         return;
     }
+
+    u = ngx_safe_event_connection(wev);
 
     if (u->read->ready) {
         ngx_safe_post_event(u->read);
@@ -1371,7 +1424,7 @@ ngx_mail_proxy_read_response(ngx_mail_session_t *s, ngx_uint_t state)
 
 
 static void
-ngx_mail_proxy_set_proxying_action(ngx_log_t *log, ngx_uint_t to_client,
+ngx_mail_proxy_set_proxying_action(const ngx_log_t *log, ngx_uint_t to_client,
     ngx_uint_t sending)
 {
     if (to_client) {
@@ -1393,37 +1446,84 @@ ngx_mail_proxy_set_proxying_action(ngx_log_t *log, ngx_uint_t to_client,
 }
 
 
+/* the client's events once proxying */
 static void
 ngx_mail_proxy_handler(ngx_event_t *ev)
+{
+    ngx_connection_t  *c;
+
+    c = ngx_safe_event_connection(ev);
+
+    ngx_mail_proxy_relay(c, 0, ev->write, ev->timedout, c->close);
+}
+
+
+/* the upstream's events once proxying; it finds the client by its handle */
+static void
+ngx_mail_proxy_upstream_handler(ngx_event_t *ev)
+{
+    ngx_connection_t  *_Nullable client, *u;
+
+    u = ngx_safe_event_connection(ev);
+
+    client = ngx_mail_peer_client(u);
+    if (client == NULL) {
+        ngx_mail_peer_close_orphan(u);
+        return;
+    }
+
+    ngx_mail_proxy_relay(client, 1, ev->write, ev->timedout, u->close);
+}
+
+
+/* the client, or its upstream: found again after a call that changed one of
+   their events, which ends the borrows of the client's session */
+static ngx_connection_t *
+ngx_mail_proxy_side(ngx_connection_t *client, ngx_uint_t upstream)
+{
+    if (!upstream) {
+        return client;
+    }
+
+    return ngx_mail_proxy_upstream(ngx_mail_proxy_ctx(ngx_mail_session(client)));
+}
+
+
+/*
+ * An event of the client (upstream == 0) or of the upstream, whose flags are
+ * write, timedout and its connection's close. The upstream logs to its
+ * client's log (ngx_mail_proxy_peer_init), so client->log is nginx's c->log.
+ */
+static void
+ngx_mail_proxy_relay(ngx_connection_t *client, ngx_uint_t upstream,
+    ngx_uint_t write, ngx_uint_t timedout, ngx_uint_t close)
 {
     size_t                 size;
     ssize_t                n;
     ngx_buf_t             *b;
     ngx_uint_t             do_write, to_client;
-    ngx_connection_t      *c, *client, *u, *src, *dst;
+    ngx_connection_t      *u, *src, *dst;
     ngx_mail_session_t    *s;
     ngx_mail_proxy_ctx_t  *p;
     ngx_mail_proxy_conf_t *pcf;
 
-    c = ngx_safe_event_connection(ev);
-    s = ngx_mail_session(c);
+    s = ngx_mail_session(client);
     p = ngx_mail_proxy_ctx(s);
     u = ngx_mail_proxy_upstream(p);
-    client = ngx_mail_peer_client(u);
 
-    if (ev->timedout || c->close) {
-        ngx_safe_log_set_action(c->log, "proxying");
+    if (timedout || close) {
+        ngx_safe_log_set_action(client->log, "proxying");
 
-        if (c->close) {
-            NGX_SAFE_LOG(NGX_LOG_INFO, c->log, 0, "shutdown timeout");
+        if (close) {
+            NGX_SAFE_LOG(NGX_LOG_INFO, client->log, 0, "shutdown timeout");
 
-        } else if (c == client) {
-            NGX_SAFE_LOG(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT,
+        } else if (!upstream) {
+            NGX_SAFE_LOG(NGX_LOG_INFO, client->log, NGX_ETIMEDOUT,
                          "client timed out");
-            c->timedout = 1;
+            client->timedout = 1;
 
         } else {
-            NGX_SAFE_LOG(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT,
+            NGX_SAFE_LOG(NGX_LOG_INFO, client->log, NGX_ETIMEDOUT,
                          "upstream timed out");
         }
 
@@ -1433,7 +1533,7 @@ ngx_mail_proxy_handler(ngx_event_t *ev)
 
     /* the client's write event and the upstream's read event move bytes
        from the upstream to the client, in the proxy buffer */
-    to_client = ((c == client) == (ev->write != 0));
+    to_client = (!upstream == (write != 0));
 
     if (to_client) {
         src = u;
@@ -1446,9 +1546,9 @@ ngx_mail_proxy_handler(ngx_event_t *ev)
         b = s->buffer;
     }
 
-    do_write = ev->write ? 1 : 0;
+    do_write = write ? 1 : 0;
 
-    NGX_SAFE_LOG_DEBUG(NGX_LOG_DEBUG_MAIL, c->log, 0,
+    NGX_SAFE_LOG_DEBUG(NGX_LOG_DEBUG_MAIL, client->log, 0,
                        "mail proxy handler: %ui, #%d > #%d",
                        NGX_SAFE_UINT(do_write), NGX_SAFE_CINT(src->fd),
                        NGX_SAFE_CINT(dst->fd));
@@ -1460,7 +1560,7 @@ ngx_mail_proxy_handler(ngx_event_t *ev)
             size = b->last - b->pos;
 
             if (size && dst->write->ready) {
-                ngx_mail_proxy_set_proxying_action(c->log, to_client, 1);
+                ngx_mail_proxy_set_proxying_action(client->log, to_client, 1);
 
                 n = ngx_safe_connection_send(dst, b->pos, size);
 
@@ -1483,7 +1583,7 @@ ngx_mail_proxy_handler(ngx_event_t *ev)
         size = b->end - b->last;
 
         if (size && src->read->ready) {
-            ngx_mail_proxy_set_proxying_action(c->log, to_client, 0);
+            ngx_mail_proxy_set_proxying_action(client->log, to_client, 0);
 
             n = ngx_safe_connection_recv(src, ngx_mail_proxy_buf_free_space(b),
                                          size);
@@ -1508,44 +1608,61 @@ ngx_mail_proxy_handler(ngx_event_t *ev)
         break;
     }
 
-    ngx_safe_log_set_action(c->log, "proxying");
+    ngx_safe_log_set_action(client->log, "proxying");
 
     if ((client->read->eof && s->buffer->pos == s->buffer->last)
         || (u->read->eof && p->buffer->pos == p->buffer->last)
         || (client->read->eof && u->read->eof))
     {
-        ngx_mail_proxy_clear_action(c->log);
-        NGX_SAFE_LOG(NGX_LOG_INFO, c->log, 0, "proxied session done");
-        ngx_safe_log_set_action(c->log, "proxying");
+        ngx_mail_proxy_clear_action(client->log);
+        NGX_SAFE_LOG(NGX_LOG_INFO, client->log, 0, "proxied session done");
+        ngx_safe_log_set_action(client->log, "proxying");
 
         ngx_mail_proxy_close_session(client);
         return;
     }
 
-    if (ngx_handle_write_event(dst->write, 0) != NGX_OK) {
+    /* dst is the upstream when the bytes go to it, src when they come from
+       it; each is found again after the call before */
+    if (ngx_handle_write_event(ngx_mail_proxy_side(client, !to_client)->write,
+                               0)
+        != NGX_OK
+        || ngx_handle_read_event(ngx_mail_proxy_side(client, !to_client)->read,
+                                 0)
+           != NGX_OK
+        || ngx_handle_write_event(ngx_mail_proxy_side(client, to_client)->write,
+                                  0)
+           != NGX_OK
+        || ngx_handle_read_event(ngx_mail_proxy_side(client, to_client)->read,
+                                 0)
+           != NGX_OK)
+    {
         ngx_mail_proxy_close_session(client);
         return;
     }
 
-    if (ngx_handle_read_event(dst->read, 0) != NGX_OK) {
-        ngx_mail_proxy_close_session(client);
+    if (!upstream) {
+        pcf = ngx_mail_proxy_conf(ngx_mail_session(client));
+        ngx_safe_add_timer(client->read, pcf->timeout);
+    }
+}
+
+
+/* the internal error from an event of the upstream: its client is found
+   again, since a call that changed the event ended the borrow */
+static void
+ngx_mail_proxy_peer_error(ngx_event_t *ev)
+{
+    ngx_connection_t  *_Nullable c, *u;
+
+    u = ngx_safe_event_connection(ev);
+    c = ngx_mail_peer_client(u);
+    if (c == NULL) {
+        ngx_mail_peer_close_orphan(u);
         return;
     }
 
-    if (ngx_handle_write_event(src->write, 0) != NGX_OK) {
-        ngx_mail_proxy_close_session(client);
-        return;
-    }
-
-    if (ngx_handle_read_event(src->read, 0) != NGX_OK) {
-        ngx_mail_proxy_close_session(client);
-        return;
-    }
-
-    if (c == client) {
-        pcf = ngx_mail_proxy_conf(s);
-        ngx_safe_add_timer(c->read, pcf->timeout);
-    }
+    ngx_mail_proxy_internal_server_error(c);
 }
 
 

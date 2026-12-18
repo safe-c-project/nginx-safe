@@ -149,7 +149,7 @@ ngx_safe_arg_static_(const char *__single _Static s)
 
 
 
-void ngx_safe_log_args(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
+void ngx_safe_log_args(ngx_uint_t level, const ngx_log_t *log, ngx_err_t err,
     const char *__null_terminated fmt,
     const ngx_safe_arg_t *__counted_by(n) args, size_t n);
 void ngx_safe_conf_log_args(ngx_uint_t level, ngx_conf_t *cf, ngx_err_t err,

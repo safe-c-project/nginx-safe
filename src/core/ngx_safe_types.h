@@ -392,9 +392,12 @@ ngx_safe_cstr_bytes(u_char *p)
  * ngx_str_t has no pool mark, so storing a pool block in one is not followed:
  * data must be a block of the pool that holds s (or of one that outlives it),
  * a string literal, or an array that outlives s. Every caller says which.
+ * s is _Unchecked for the same reason: data may be a part of what s holds
+ * (s->data + n), which a checked s would refuse next to it.
  */
 __unsafe static inline void
-ngx_safe_str_set(ngx_str_t *s, u_char *__counted_by(len) data, size_t len)
+ngx_safe_str_set(ngx_str_t *_Unchecked s, u_char *__counted_by(len) data,
+    size_t len)
 {
     s->len = len;
     s->data = data;
@@ -402,9 +405,10 @@ ngx_safe_str_set(ngx_str_t *s, u_char *__counted_by(len) data, size_t len)
 
 
 /* data is counted by len, so both are stored; shrinking keeps the pointer, so
-   nothing moves. A longer len is ignored. */
+   nothing moves. A longer len is ignored. s is _Unchecked as in
+   ngx_safe_str_set */
 __unsafe static inline void
-ngx_safe_str_shrink(ngx_str_t *s, size_t len)
+ngx_safe_str_shrink(ngx_str_t *_Unchecked s, size_t len)
 {
     if (len <= s->len) {
         s->len = len;
@@ -494,10 +498,12 @@ ngx_safe_connection_log(ngx_connection_t *c)
 }
 
 
+/* log is const in the ownership sense: action points at a string literal, so
+   the store frees and allocates nothing and ends no borrow of the log's owner */
 __unsafe static inline void
-ngx_safe_log_set_action(ngx_log_t *log, const char *_Static action)
+ngx_safe_log_set_action(const ngx_log_t *log, const char *_Static action)
 {
-    log->action = __unsafe_forge_single(char *, action);
+    ((ngx_log_t *) log)->action = __unsafe_forge_single(char *, action);
 }
 
 
@@ -530,7 +536,7 @@ name(ngx_log_t *log)                                                          \
 }                                                                             \
                                                                               \
 __unsafe NGX_SAFE_FN void                                                     \
-name##_set(ngx_log_t *log, T *data)                                           \
+name##_set(ngx_log_t *log, T *_Unchecked data)                                \
 {                                                                             \
     log->data = data;                                                         \
 }
@@ -656,23 +662,25 @@ ngx_safe_connection_pool(ngx_connection_t *c)
 
 /*
  * c->recv, a function pointer field: the call is checked to pass buf with
- * the size bytes it may read into.
+ * the size bytes it may read into. c is const: recv and send change only
+ * flags of c's events and SSL state and free or allocate nothing c owns, so
+ * a buffer of c's pool may be passed with c.
  */
 __unsafe static inline ssize_t
-ngx_safe_connection_recv(ngx_connection_t *c, u_char *__counted_by(size) buf,
-    size_t size)
+ngx_safe_connection_recv(const ngx_connection_t *c,
+    u_char *__counted_by(size) buf, size_t size)
 {
-    return c->recv(c, buf, size);
+    return c->recv((ngx_connection_t *) c, buf, size);
 }
 
 
 /* c->send, a function pointer field: the call is checked to pass buf with
-   the size bytes it may write from */
+   the size bytes it may write from; c is const as for recv */
 __unsafe static inline ssize_t
-ngx_safe_connection_send(ngx_connection_t *c, u_char *__counted_by(size) buf,
-    size_t size)
+ngx_safe_connection_send(const ngx_connection_t *c,
+    const u_char *__counted_by(size) buf, size_t size)
 {
-    return c->send(c, buf, size);
+    return c->send((ngx_connection_t *) c, (u_char *) buf, size);
 }
 
 
@@ -694,21 +702,21 @@ ngx_safe_connection_error(ngx_connection_t *c, ngx_err_t err,
  * connection's pool.
  */
 static inline struct sockaddr *
-ngx_safe_connection_sockaddr(ngx_connection_t *c)
+ngx_safe_connection_sockaddr(const ngx_connection_t *c)
 {
     return c->sockaddr;
 }
 
 
 static inline struct sockaddr *
-ngx_safe_connection_local_sockaddr(ngx_connection_t *c)
+ngx_safe_connection_local_sockaddr(const ngx_connection_t *c)
 {
     return c->local_sockaddr;
 }
 
 
 static inline ngx_proxy_protocol_t *_Nullable
-ngx_safe_connection_proxy_protocol(ngx_connection_t *c)
+ngx_safe_connection_proxy_protocol(const ngx_connection_t *c)
 {
     return c->proxy_protocol;
 }
@@ -723,7 +731,7 @@ name(ngx_connection_t *c)                                                     \
 }                                                                             \
                                                                               \
 __unsafe NGX_SAFE_FN void                                                     \
-name##_set(ngx_connection_t *c, T *data)                                      \
+name##_set(ngx_connection_t *c, T *_Unchecked data)                           \
 {                                                                             \
     c->data = data;                                                           \
 }
@@ -1086,7 +1094,7 @@ ngx_safe_pid(void)
  * a time (ClangIR cannot copy a volatile struct).
  */
 __unsafe static inline ngx_str_t
-ngx_safe_cached_str(volatile ngx_str_t *v)
+ngx_safe_cached_str(const volatile ngx_str_t *v)
 {
     size_t      len;
     ngx_str_t   s;
@@ -1173,7 +1181,7 @@ ngx_safe_random(void)
 #define NGX_MAIL_CONF_OF(name, T, prefix, kind)                               \
                                                                               \
 __unsafe NGX_SAFE_FN T *                                                      \
-name(ngx_mail_session_t *s)                                                   \
+name(const ngx_mail_session_t *s)                                             \
 {                                                                             \
     return ((void **__unsafe_indexable) s->kind##_conf)                       \
                [(prefix##_module).ctx_index];                                 \

@@ -372,10 +372,11 @@ ngx_int_t ngx_get_full_name(ngx_pool_t *pool, ngx_str_t *prefix, ngx_str_t *name
    put there (an http connection or a request, a mail session), read and set
    only through typed accessors in ngx_safe_types.h. The connection itself is
    an element of the cycle's connections array, not a pool block: closing it
-   destroys pool, never the struct. pool is the connection's own (an accepted one's; a
-   peer's is lent the client's), so a borrow of a block of it ends when the connection
-   is passed to a call that may change it. buffer is null until a module makes one;
-   accepting a connection sets both its addresses. */
+   destroys pool, never the struct. pool is the connection's own (an accepted one's;
+   a mail auth_http peer holds its request's, an upstream none), so a borrow of a
+   block of it ends when the connection is passed to a call that may change it.
+   buffer is null until a module makes one; accepting a connection sets both its
+   addresses. data of a mail peer is its client connection (ngx_mail_safe.h). */
 struct ngx_connection_s {
     void               *_Unchecked _Nullable data;
     ngx_event_t        *read;

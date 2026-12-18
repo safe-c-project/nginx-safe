@@ -258,19 +258,20 @@ ngx_safe_format(u_char *__counted_by(max) buf, size_t max,
 
 /* __unsafe: variadic calls; each format reads what it is passed */
 __unsafe static void
-ngx_safe_log_mismatch(ngx_log_t *log, const char *__null_terminated fmt)
+ngx_safe_log_mismatch(const ngx_log_t *log, const char *__null_terminated fmt)
 {
-    ngx_log_error(NGX_LOG_ALERT, log, 0,
+    ngx_log_error(NGX_LOG_ALERT, (ngx_log_t *) log, 0,
                   "ngx_safe_log: arguments do not match \"%s\"", fmt);
 }
 
 
-/* "%*s" copies the message as it is, so the line is ngx_log_error's */
+/* "%*s" copies the message as it is, so the line is ngx_log_error's; the log is
+   only read (ngx_log_error_core and the log handlers write nothing to it) */
 __unsafe static void
-ngx_safe_log_emit(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
+ngx_safe_log_emit(ngx_uint_t level, const ngx_log_t *log, ngx_err_t err,
     u_char *__counted_by(len) msg, size_t len)
 {
-    ngx_log_error_core(level, log, err, "%*s", len, msg);
+    ngx_log_error_core(level, (ngx_log_t *) log, err, "%*s", len, msg);
 }
 
 
@@ -283,7 +284,7 @@ ngx_safe_conf_log_emit(ngx_uint_t level, ngx_conf_t *cf, ngx_err_t err,
 
 
 void
-ngx_safe_log_args(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
+ngx_safe_log_args(ngx_uint_t level, const ngx_log_t *log, ngx_err_t err,
     const char *__null_terminated fmt,
     const ngx_safe_arg_t *__counted_by(n) args, size_t n)
 {

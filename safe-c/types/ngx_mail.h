@@ -221,7 +221,7 @@ void ngx_mail_send(ngx_event_t *wev);
 void ngx_mail_auth_http_init(ngx_connection_t *c);
 void ngx_mail_proxy_init(ngx_connection_t *c, ngx_addr_t *peer);
 /* prefix has len bytes */
-ngx_int_t ngx_mail_auth_cram_md5_salt(ngx_mail_session_t *s, const ngx_connection_t *c,
+ngx_int_t ngx_mail_auth_cram_md5_salt(ngx_mail_session_t *s, ngx_connection_t *c,
     char *__counted_by(len) prefix, size_t len);
 /* as nginx declares them: they free nothing and keep no pointer they are passed */
 ngx_int_t ngx_handle_read_event(ngx_event_t *rev, ngx_uint_t flags);

@@ -38,7 +38,7 @@ ngx_mail_listening_port(ngx_listening_t *ls)
 /* port->addrs is naddrs of ngx_mail_in_addr_t, or on an IPv6 port of
    ngx_mail_in6_addr_t (ngx_mail_add_addrs, ngx_mail_add_addrs6) */
 __unsafe static ngx_mail_in_addr_t *__bidi_indexable
-ngx_mail_port_addrs(ngx_mail_port_t *port)
+ngx_mail_port_addrs(const ngx_mail_port_t *port)
 {
     return __unsafe_forge_bidi_indexable(ngx_mail_in_addr_t *, port->addrs,
                                  port->naddrs * sizeof(ngx_mail_in_addr_t));
@@ -47,7 +47,7 @@ ngx_mail_port_addrs(ngx_mail_port_t *port)
 
 #if (NGX_HAVE_INET6)
 __unsafe static ngx_mail_in6_addr_t *__bidi_indexable
-ngx_mail_port_addrs6(ngx_mail_port_t *port)
+ngx_mail_port_addrs6(const ngx_mail_port_t *port)
 {
     return __unsafe_forge_bidi_indexable(ngx_mail_in6_addr_t *, port->addrs,
                                  port->naddrs * sizeof(ngx_mail_in6_addr_t));
@@ -68,27 +68,30 @@ ngx_mail_in6_addr_eq(const struct in6_addr *a, const struct in6_addr *b)
 /*
  * A new zeroed session in c's pool. The pool-block rule refuses a struct with
  * nginx's plain pointers in it (it cannot tell they own nothing); the
- * session's pointers all point to blocks of c->pool or to configuration.
+ * session's pointers all point to blocks of c->pool or to configuration. c is
+ * const as for ngx_mail_pnalloc.
  */
 __unsafe static ngx_mail_session_t *_Nullable
-ngx_mail_session_alloc(ngx_connection_t *c)
+ngx_mail_session_alloc(const ngx_connection_t *c)
 {
     return ngx_pcalloc(c->pool, sizeof(ngx_mail_session_t));
 }
 
 
-/* nginx's macro copies the configured log's file, writer and level into the
-   connection's log; ngx_log_t is not restated */
+/* nginx's macro copies the configured log's file, writer and level (the
+   session's server's error_log, found from c) into the connection's log;
+   ngx_log_t is not restated */
 __unsafe static void
-ngx_mail_set_connection_log(ngx_connection_t *c, ngx_log_t *l)
+ngx_mail_set_connection_log(ngx_connection_t *c)
 {
-    ngx_set_connection_log(c, l);
+    ngx_set_connection_log(c, ngx_mail_core_srv_conf(c->data)->error_log);
 }
 
 
-/* the log handler's context, in c's pool; the same rule as the session's */
+/* the log handler's context, in c's pool; the same rule as the session's (c is
+   const as for ngx_mail_pnalloc) */
 __unsafe static ngx_mail_log_ctx_t *_Nullable
-ngx_mail_log_ctx_alloc(ngx_connection_t *c)
+ngx_mail_log_ctx_alloc(const ngx_connection_t *c)
 {
     return ngx_palloc(c->pool, sizeof(ngx_mail_log_ctx_t));
 }
@@ -97,40 +100,47 @@ ngx_mail_log_ctx_alloc(ngx_connection_t *c)
 /* the protocol's handlers take the session and its connection: a call
    through the protocol's function pointers, with the session c->data */
 __unsafe static void
-ngx_mail_protocol_init_session(ngx_mail_protocol_t *p, ngx_connection_t *c)
+ngx_mail_protocol_init_session(ngx_connection_t *c)
 {
-    p->init_session(c->data, c);
+    ngx_mail_core_srv_conf(c->data)->protocol->init_session(c->data, c);
 }
 
 
 __unsafe static ngx_int_t
-ngx_mail_protocol_parse_command(ngx_mail_protocol_t *p, ngx_mail_session_t *s)
+ngx_mail_protocol_parse_command(ngx_mail_session_t *s)
 {
-    return p->parse_command(s);
+    return ngx_mail_core_srv_conf(s)->protocol->parse_command(s);
 }
 
 
 /* ngx_mail_send and the log handler are this program's functions, declared in
    nginx's header; stored by name */
 __unsafe static void
-ngx_mail_set_send_handler(ngx_event_t *wev)
+ngx_mail_set_send_handler(const ngx_event_t *wev)
 {
-    wev->handler = ngx_mail_send;
+    /* const as in ngx_mail_set_event_handler */
+    ((ngx_event_t *) wev)->handler = ngx_mail_send;
 }
 
 
 __unsafe static void
-ngx_mail_set_log_handler(ngx_log_t *log)
+ngx_mail_set_log_handler(const ngx_log_t *log)
 {
-    log->handler = ngx_mail_log_error;
+    /* const as in ngx_mail_set_event_handler */
+    ((ngx_log_t *) log)->handler = ngx_mail_log_error;
 }
 
 
 /* the session's array of module contexts, ngx_mail_max_module of them;
-   ngx_mail_max_module is set at configuration, before workers start */
+   ngx_mail_max_module is set at configuration, before workers start. c is
+   const as for ngx_mail_pnalloc; s->ctx is _Unchecked, so the store changes
+   no owner */
 __unsafe static ngx_int_t
-ngx_mail_session_alloc_ctx(ngx_mail_session_t *s, const ngx_connection_t *c)
+ngx_mail_session_alloc_ctx(const ngx_connection_t *c)
 {
+    ngx_mail_session_t  *s;
+
+    s = (ngx_mail_session_t *) c->data;
     s->ctx = ngx_pcalloc(c->pool, sizeof(void *) * ngx_mail_max_module);
 
     return s->ctx == NULL ? NGX_ERROR : NGX_OK;
@@ -177,6 +187,7 @@ ngx_mail_init_connection(ngx_connection_t *c)
     ngx_mail_in_addr_t        *addr;
     ngx_mail_session_t        *s;
     ngx_mail_addr_conf_t      *addr_conf;
+    ngx_uint_t                 proxy_protocol;
     ngx_mail_core_srv_conf_t  *cscf;
     u_char                     text[NGX_SOCKADDR_STRLEN];
 #if (NGX_HAVE_INET6)
@@ -201,6 +212,9 @@ ngx_mail_init_connection(ngx_connection_t *c)
             ngx_mail_close_connection(c);
             return;
         }
+
+        /* getsockname changed c */
+        port = ngx_mail_listening_port(c->listening);
 
         sa = ngx_safe_connection_local_sockaddr(c);
 
@@ -260,6 +274,9 @@ ngx_mail_init_connection(ngx_connection_t *c)
         }
     }
 
+    /* kept: the calls below end the borrow of addr_conf */
+    proxy_protocol = addr_conf->proxy_protocol;
+
     s = ngx_mail_session_alloc(c);
     if (s == NULL) {
         ngx_mail_close_connection(c);
@@ -282,9 +299,9 @@ ngx_mail_init_connection(ngx_connection_t *c)
 
     s = ngx_mail_session(c);
 
-    cscf = ngx_mail_core_srv_conf(s);
+    ngx_mail_set_connection_log(c);
 
-    ngx_mail_set_connection_log(c, cscf->error_log);
+    s = ngx_mail_session(c);
 
     len = ngx_sock_ntop(ngx_safe_connection_sockaddr(c), c->socklen, text,
                         NGX_SOCKADDR_STRLEN, 1);
@@ -312,16 +329,17 @@ ngx_mail_init_connection(ngx_connection_t *c)
     rev = c->read;
     ngx_mail_set_event_handler(rev, ngx_mail_init_session_handler);
 
-    if (addr_conf->proxy_protocol) {
+    if (proxy_protocol) {
         ngx_safe_log_set_action(c->log, "reading PROXY protocol");
 
         ngx_mail_set_event_handler(rev, ngx_mail_proxy_protocol_handler);
 
         if (!rev->ready) {
+            cscf = ngx_mail_core_srv_conf(ngx_mail_session(c));
             ngx_safe_add_timer(rev, cscf->timeout);
 
             if (ngx_handle_read_event(rev, 0) != NGX_OK) {
-                ngx_mail_close_connection(c);
+                ngx_mail_close_connection(ngx_safe_event_connection(rev));
             }
 
             return;
@@ -375,7 +393,7 @@ ngx_mail_proxy_protocol_handler(ngx_event_t *rev)
             }
 
             if (ngx_handle_read_event(rev, 0) != NGX_OK) {
-                ngx_mail_close_connection(c);
+                ngx_mail_close_connection(ngx_safe_event_connection(rev));
             }
 
             return;
@@ -604,19 +622,19 @@ ngx_mail_init_session(ngx_connection_t *c)
 
     s->protocol = cscf->protocol->type;
 
-    if (ngx_mail_session_alloc_ctx(s, c) != NGX_OK) {
+    if (ngx_mail_session_alloc_ctx(c) != NGX_OK) {
         ngx_mail_internal_server_error(c);
         return;
     }
 
     ngx_mail_set_send_handler(c->write);
 
-    ngx_mail_protocol_init_session(cscf->protocol, c);
+    ngx_mail_protocol_init_session(c);
 }
 
 
 ngx_int_t
-ngx_mail_salt(ngx_mail_session_t *s, const ngx_connection_t *c,
+ngx_mail_salt(ngx_mail_session_t *s, ngx_connection_t *c,
     ngx_mail_core_srv_conf_t *cscf)
 {
     u_char  *p;
@@ -670,7 +688,7 @@ ngx_mail_starttls_only(ngx_mail_session_t *s, ngx_connection_t *c)
  * decoded bytes. Each AUTH method below did this by hand.
  */
 static ngx_int_t
-ngx_mail_decode_base64(const ngx_connection_t *c, ngx_str_t *dst,
+ngx_mail_decode_base64(ngx_connection_t *c, ngx_str_t *dst,
     ngx_str_t *src)
 {
     u_char  *p;
@@ -694,7 +712,7 @@ ngx_mail_decode_base64(const ngx_connection_t *c, ngx_str_t *dst,
 
 
 ngx_int_t
-ngx_mail_auth_plain(ngx_mail_session_t *s, const ngx_connection_t *c,
+ngx_mail_auth_plain(ngx_mail_session_t *s, ngx_connection_t *c,
     ngx_uint_t n)
 {
     u_char     *p, *pos, *last;
@@ -757,7 +775,7 @@ ngx_mail_auth_plain(ngx_mail_session_t *s, const ngx_connection_t *c,
 
 
 ngx_int_t
-ngx_mail_auth_login_username(ngx_mail_session_t *s, const ngx_connection_t *c,
+ngx_mail_auth_login_username(ngx_mail_session_t *s, ngx_connection_t *c,
     ngx_uint_t n)
 {
     ngx_int_t   rc;
@@ -792,7 +810,7 @@ ngx_mail_auth_login_username(ngx_mail_session_t *s, const ngx_connection_t *c,
 
 
 ngx_int_t
-ngx_mail_auth_login_password(ngx_mail_session_t *s, const ngx_connection_t *c)
+ngx_mail_auth_login_password(ngx_mail_session_t *s, ngx_connection_t *c)
 {
     ngx_int_t   rc;
     ngx_str_t  *arg, passwd;
@@ -830,7 +848,7 @@ ngx_mail_auth_login_password(ngx_mail_session_t *s, const ngx_connection_t *c)
 
 
 ngx_int_t
-ngx_mail_auth_cram_md5_salt(ngx_mail_session_t *s, const ngx_connection_t *c,
+ngx_mail_auth_cram_md5_salt(ngx_mail_session_t *s, ngx_connection_t *c,
     char *__counted_by(len) prefix, size_t len)
 {
     u_char     *p, *q;
@@ -864,7 +882,7 @@ ngx_mail_auth_cram_md5_salt(ngx_mail_session_t *s, const ngx_connection_t *c,
 
 
 ngx_int_t
-ngx_mail_auth_cram_md5(ngx_mail_session_t *s, const ngx_connection_t *c)
+ngx_mail_auth_cram_md5(ngx_mail_session_t *s, ngx_connection_t *c)
 {
     u_char     *p, *last;
     ngx_int_t   rc;
@@ -917,7 +935,7 @@ ngx_mail_auth_cram_md5(ngx_mail_session_t *s, const ngx_connection_t *c)
 
 
 ngx_int_t
-ngx_mail_auth_external(ngx_mail_session_t *s, const ngx_connection_t *c,
+ngx_mail_auth_external(ngx_mail_session_t *s, ngx_connection_t *c,
     ngx_uint_t n)
 {
     ngx_int_t   rc;
@@ -993,6 +1011,9 @@ ngx_mail_send(ngx_event_t *wev)
             ngx_safe_del_timer(wev);
         }
 
+        c = ngx_safe_event_connection(wev);
+        s = ngx_mail_session(c);
+
         if (s->quit) {
             ngx_mail_close_connection(c);
             return;
@@ -1067,9 +1088,11 @@ ngx_mail_read_command(ngx_mail_session_t *unused, ngx_connection_t *c)
         }
     }
 
-    cscf = ngx_mail_core_srv_conf(s);
+    rc = ngx_mail_protocol_parse_command(s);
 
-    rc = ngx_mail_protocol_parse_command(cscf->protocol, s);
+    /* the parser changed s */
+    b = s->buffer;
+    cscf = ngx_mail_core_srv_conf(s);
 
     if (rc == NGX_AGAIN) {
 
@@ -1135,6 +1158,7 @@ ngx_mail_auth(ngx_mail_session_t *unused, ngx_connection_t *c)
         ngx_safe_del_timer(c->read);
     }
 
+    s = ngx_mail_session(c);
     s->login_attempt++;
 
     ngx_mail_auth_http_init(c);
