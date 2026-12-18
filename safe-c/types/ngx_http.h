@@ -340,6 +340,9 @@ void ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
     const char *fmt, ...);
 ngx_int_t ngx_http_discard_request_body(ngx_http_request_t *r);
 /* name->data is set to a block of r->pool, and the result is null or points into it */
+/* reads up to size bytes into buf; keeps no pointer it is given */
+ssize_t ngx_read_file(ngx_file_t *file, u_char *__counted_by(size) buf, size_t size,
+    off_t offset);
 u_char *_Nullable ngx_http_map_uri_to_path(ngx_http_request_t *r, ngx_str_t *name,
     size_t *root_length, size_t reserved);
 
