@@ -429,6 +429,19 @@ ngx_safe_cpymem(u_char *__bidi_indexable p, const void *__sized_by(n) src,
 
 
 /*
+ * b's data, pos..last, as offsets from start. Both are made from start, so
+ * they are checked against start..end; a pos made from itself would keep its
+ * old pos..last range and trap once last grew past it.
+ */
+static inline void
+ngx_safe_buf_set_data(ngx_buf_t *b, size_t pos, size_t last)
+{
+    b->pos = b->start + pos;
+    b->last = b->start + last;
+}
+
+
+/*
  * A static ngx_str_t: ngx_string("x") in an initializer is a const literal
  * stored in a u_char *, which is refused; the bytes are a static array here.
  */
@@ -474,7 +487,7 @@ ngx_safe_cycle_log(ngx_cycle_t *cycle)
 }
 
 
-__unsafe static inline ngx_log_t *
+static inline ngx_log_t *
 ngx_safe_connection_log(ngx_connection_t *c)
 {
     return c->log;
@@ -485,6 +498,41 @@ __unsafe static inline void
 ngx_safe_log_set_action(ngx_log_t *log, const char *_Static action)
 {
     log->action = __unsafe_forge_single(char *, action);
+}
+
+
+/* null or a string literal: nginx sets log->action only from literals */
+__unsafe static inline const char *__null_terminated _Nullable
+ngx_safe_log_action(ngx_log_t *log)
+{
+    return __unsafe_forge_null_terminated(const char *, log->action);
+}
+
+
+/* log->handler, a function pointer field; h is a function of this program */
+__unsafe static inline void
+ngx_safe_log_set_handler(ngx_log_t *log, ngx_log_handler_pt _Nullable h)
+{
+    log->handler = h;
+}
+
+
+/*
+ * log->data is whatever the module that set log->handler put there (the http
+ * module's log context); only that module's code names its type.
+ */
+#define NGX_LOG_DATA_OF(name, T)                                              \
+                                                                              \
+__unsafe NGX_SAFE_FN T *                                                      \
+name(ngx_log_t *log)                                                          \
+{                                                                             \
+    return log->data;                                                         \
+}                                                                             \
+                                                                              \
+__unsafe NGX_SAFE_FN void                                                     \
+name##_set(ngx_log_t *log, T *data)                                           \
+{                                                                             \
+    log->data = data;                                                         \
 }
 
 
@@ -548,10 +596,57 @@ ngx_safe_del_timer(ngx_event_t *ev)
 {
     ngx_del_timer(ev);
 }
+
+
+/* ngx_post_event onto ngx_posted_events, the event loop's queue */
+__unsafe static inline void
+ngx_safe_post_event(ngx_event_t *ev)
+{
+    ngx_post_event(ev, &ngx_posted_events);
+}
+
+
+/*
+ * The event module's flags and its calls (ngx_event_actions); both are set
+ * once when the worker starts, before it handles any event.
+ */
+static inline ngx_uint_t
+ngx_safe_event_flags(void)
+{
+    __unsafe {
+        return ngx_event_flags;
+    }
+}
+
+
+__unsafe static inline ngx_int_t
+ngx_safe_del_event(ngx_event_t *ev, ngx_int_t event, ngx_uint_t flags)
+{
+    return ngx_del_event(ev, event, flags);
+}
+
+
+static inline ngx_uint_t
+ngx_safe_use_accept_mutex(void)
+{
+    __unsafe {
+        return ngx_use_accept_mutex;
+    }
+}
+
+
+/* ngx_terminate or ngx_exiting: set by the signal handler, read between events */
+static inline ngx_uint_t
+ngx_safe_worker_exiting(void)
+{
+    __unsafe {
+        return ngx_terminate || ngx_exiting;
+    }
+}
 #endif
 
 
-__unsafe static inline ngx_pool_t *
+static inline ngx_pool_t *
 ngx_safe_connection_pool(ngx_connection_t *c)
 {
     return c->pool;
@@ -559,26 +654,49 @@ ngx_safe_connection_pool(ngx_connection_t *c)
 
 
 /*
+ * c->recv, a function pointer field: the call is checked to pass buf with
+ * the size bytes it may read into.
+ */
+__unsafe static inline ssize_t
+ngx_safe_connection_recv(ngx_connection_t *c, u_char *__counted_by(size) buf,
+    size_t size)
+{
+    return c->recv(c, buf, size);
+}
+
+
+/* ngx_connection_error takes a char *; text is a string literal it only reads */
+__unsafe static inline ngx_int_t
+ngx_safe_connection_error(ngx_connection_t *c, ngx_err_t err,
+    const char *_Static text)
+{
+    return ngx_connection_error(c, err, __unsafe_forge_single(char *, text));
+}
+
+
+/*
+ * (Plain functions now: the connection and the header are restated in
+ * safe-c/types/ngx_core.h, so their fields are checked.)
  * A connection's addresses: the peer's is set when the connection is
  * accepted, the local one by ngx_connection_local_sockaddr, and the PROXY
  * protocol header (null without one) when it is read; all are blocks of the
  * connection's pool.
  */
-__unsafe static inline struct sockaddr *
+static inline struct sockaddr *
 ngx_safe_connection_sockaddr(ngx_connection_t *c)
 {
     return c->sockaddr;
 }
 
 
-__unsafe static inline struct sockaddr *
+static inline struct sockaddr *
 ngx_safe_connection_local_sockaddr(ngx_connection_t *c)
 {
     return c->local_sockaddr;
 }
 
 
-__unsafe static inline ngx_proxy_protocol_t *_Nullable
+static inline ngx_proxy_protocol_t *_Nullable
 ngx_safe_connection_proxy_protocol(ngx_connection_t *c)
 {
     return c->proxy_protocol;
@@ -627,6 +745,14 @@ name##_cf(ngx_conf_t *cf)                                                     \
     return ((void **__unsafe_indexable)                                       \
                ((ngx_http_conf_ctx_t *) cf->ctx)->kind##_conf)                \
                [(prefix##_module).ctx_index];                                 \
+}                                                                             \
+                                                                              \
+/* the same from an http conf ctx, a server's (hc->conf_ctx, cscf->ctx) */   \
+__unsafe NGX_SAFE_FN T *                                                      \
+name##_ctx(ngx_http_conf_ctx_t *ctx)                                          \
+{                                                                             \
+    return ((void **__unsafe_indexable) ctx->kind##_conf)                     \
+               [(prefix##_module).ctx_index];                                 \
 }
 
 
@@ -643,8 +769,50 @@ ngx_safe_http_set_content_handler(ngx_http_core_loc_conf_t *clcf,
 }
 
 
+/*
+ * A request's read and write event handlers, function pointer fields: set
+ * from functions of this program passed by name, and called as nginx does.
+ */
+__unsafe static inline void
+ngx_safe_http_set_read_event_handler(ngx_http_request_t *r,
+    ngx_http_event_handler_pt h)
+{
+    r->read_event_handler = h;
+}
+
+
+__unsafe static inline void
+ngx_safe_http_set_write_event_handler(ngx_http_request_t *r,
+    ngx_http_event_handler_pt h)
+{
+    r->write_event_handler = h;
+}
+
+
+__unsafe static inline void
+ngx_safe_http_read_event(ngx_http_request_t *r)
+{
+    r->read_event_handler(r);
+}
+
+
+__unsafe static inline void
+ngx_safe_http_write_event(ngx_http_request_t *r)
+{
+    r->write_event_handler(r);
+}
+
+
+/* a request made by ngx_http_alloc_request always has one; a fake one may not */
+static inline ngx_uint_t
+ngx_safe_http_has_write_event_handler(ngx_http_request_t *r)
+{
+    return r->write_event_handler != NULL;
+}
+
+
 /* the request's connection, and its log, live as long as the request */
-__unsafe static inline ngx_log_t *
+static inline ngx_log_t *
 ngx_safe_request_log(ngx_http_request_t *r)
 {
     return r->connection->log;
@@ -675,7 +843,7 @@ ngx_safe_header_part_elts(const ngx_list_part_t *part)
 
 
 /* the next header of the same name; nginx links them as it reads them */
-__unsafe static inline ngx_table_elt_t *_Nullable
+static inline ngx_table_elt_t *_Nullable
 ngx_safe_header_next(const ngx_table_elt_t *h)
 {
     return h->next;
@@ -860,6 +1028,17 @@ name(S *s, uintptr_t offset)                                                  \
                                                                               \
     return *__unsafe_forge_single(T *__single *,                              \
                 (char *__unsafe_indexable) s + offset);                       \
+}                                                                             \
+                                                                              \
+__unsafe NGX_SAFE_FN void                                                     \
+name##_set(S *s, uintptr_t offset, T *_Nullable v)                            \
+{                                                                             \
+    if (offset > sizeof(S) - sizeof(T *)) {                                   \
+        ngx_abort();                                                          \
+    }                                                                         \
+                                                                              \
+    *__unsafe_forge_single(T *__single *,                                     \
+        (char *__unsafe_indexable) s + offset) = v;                           \
 }
 
 

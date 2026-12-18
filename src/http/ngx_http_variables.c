@@ -1197,17 +1197,19 @@ static ngx_int_t
 ngx_http_variable_request_line(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data)
 {
-    u_char  *p, *s, *last;
+    u_char     *p, *s, *last;
+    ngx_buf_t  *b;
 
     if (r->request_line.data == NULL) {
         s = ngx_http_variable_request_start(r);
+        b = r->header_in;
 
-        if (s == NULL) {
+        if (s == NULL || b == NULL) {
             v->not_found = 1;
             return NGX_OK;
         }
 
-        last = s + (r->header_in->last - r->request_start);
+        last = s + ((uintptr_t) b->last - (uintptr_t) r->request_start);
 
         for (p = s; p < last; p++) {
             if (*p == CR || *p == LF) {

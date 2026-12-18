@@ -229,6 +229,8 @@ ngx_int_t ngx_set_file_time(u_char *name, ngx_fd_t fd, time_t s);
 ssize_t ngx_write_chain_to_file(ngx_file_t *file, ngx_chain_t *in, off_t offset, ngx_pool_t *pool);
 /* a buffer of size bytes, the buffer struct and its bytes both blocks of pool */
 ngx_buf_t *_Nullable _In_pool ngx_create_temp_buf(ngx_pool_t *pool, size_t size) __attribute__((malloc));
+/* a chain link of pool: one ngx_free_chain gave back, or a new block */
+ngx_chain_t *_Nullable _In_pool ngx_alloc_chain_link(ngx_pool_t *pool) __attribute__((malloc));
 /* an array of n elements of size bytes, a block of p with its elements in p */
 ngx_array_t *_Nullable _In_pool ngx_array_create(ngx_pool_t *p, ngx_uint_t n, size_t size) __attribute__((malloc));
 /* fill u (or addr) with blocks of pool; keep no pointer they are passed */
@@ -260,5 +262,105 @@ ngx_int_t ngx_proxy_protocol_get_tlv(ngx_connection_t *c, ngx_str_t *name, ngx_s
 u_char *ngx_http_time(u_char *__counted_by(29) buf, time_t t);
 /* name->data may be set to a block of pool */
 ngx_int_t ngx_get_full_name(ngx_pool_t *pool, ngx_str_t *prefix, ngx_str_t *name);
+
+/* from ngx_connection.h. data is whatever the module that owns the connection
+   put there (an http connection or a request, a mail session), read and set
+   only through typed accessors in ngx_safe_types.h. The connection itself is
+   an element of the cycle's connections array, not a pool block: closing it
+   destroys pool, never the struct. buffer is null until a module makes one;
+   accepting a connection sets both its addresses. */
+struct ngx_connection_s {
+    void               *_Unchecked _Nullable data;
+    ngx_event_t        *read;
+    ngx_event_t        *write;
+
+    ngx_socket_t        fd;
+
+    ngx_recv_pt         recv;
+    ngx_send_pt         send;
+    ngx_recv_chain_pt   recv_chain;
+    ngx_send_chain_pt   send_chain;
+
+    ngx_listening_t    *listening;
+
+    off_t               sent;
+
+    ngx_log_t          *log;
+
+    ngx_pool_t         *pool;
+
+    int                 type;
+
+    struct sockaddr    *sockaddr;
+    socklen_t           socklen;
+    ngx_str_t           addr_text;
+
+    ngx_proxy_protocol_t  *_Nullable proxy_protocol;
+
+#if (NGX_QUIC || NGX_COMPAT)
+    ngx_quic_stream_t     *_Nullable quic;
+#endif
+
+#if (NGX_SSL || NGX_COMPAT)
+    ngx_ssl_connection_t  *_Nullable ssl;
+#endif
+
+    ngx_udp_connection_t  *_Nullable udp;
+
+    struct sockaddr    *local_sockaddr;
+    socklen_t           local_socklen;
+
+    ngx_buf_t          *_Nullable buffer;
+
+    ngx_queue_t         queue;
+
+    ngx_atomic_uint_t   number;
+
+    ngx_msec_t          start_time;
+    ngx_uint_t          requests;
+
+    unsigned            buffered:8;
+
+    unsigned            log_error:3;     /* ngx_connection_log_error_e */
+
+    unsigned            timedout:1;
+    unsigned            error:1;
+    unsigned            destroyed:1;
+    unsigned            pipeline:1;
+
+    unsigned            idle:1;
+    unsigned            reusable:1;
+    unsigned            close:1;
+    unsigned            shared:1;
+
+    unsigned            sendfile:1;
+    unsigned            sndlowat:1;
+    unsigned            tcp_nodelay:2;   /* ngx_connection_tcp_nodelay_e */
+    unsigned            tcp_nopush:2;    /* ngx_connection_tcp_nopush_e */
+
+    unsigned            need_last_buf:1;
+    unsigned            need_flush_buf:1;
+
+#if (NGX_HAVE_SENDFILE_NODISKIO || NGX_COMPAT)
+    unsigned            busy_count:2;
+#endif
+
+    unsigned            ktls_recv:1;
+
+#if (NGX_THREADS || NGX_COMPAT)
+    ngx_thread_task_t  *_Nullable sendfile_task;
+#endif
+};
+
+/* from ngx_hash.h: a header. lowcase_key has key.len bytes, a length a bound
+   cannot name (it is in key), so it is _Unchecked and set from a local that has
+   them; next links the headers of one name (null after the last), all of one list in one pool */
+struct ngx_table_elt_s {
+    ngx_uint_t        hash;
+    ngx_str_t         key;
+    ngx_str_t         value;
+    u_char           *__unsafe_indexable _Unchecked _Nullable lowcase_key;
+    ngx_table_elt_t  *_Nullable _In_pool next;
+};
 
 #endif
