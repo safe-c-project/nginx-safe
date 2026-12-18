@@ -47,7 +47,7 @@ fi
 for e in $SAFE_FILES; do
   o=objs-$V/${e%%:*}.o
   if [ -f "$o" ] && [ -n "$(find safe-c/types src/core/ngx_safe_c.h src/core/ngx_safe_types.h \
-       src/core/ngx_safe_log.h src/mail/ngx_mail_safe.h -newer "$o" 2>/dev/null)" ]; then
+       src/core/ngx_safe_log.h src/mail/ngx_mail_safe.h src/http/ngx_http_safe.h -newer "$o" 2>/dev/null)" ]; then
     rm -f "$o"
   fi
 done

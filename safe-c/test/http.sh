@@ -2,7 +2,7 @@
 # http.sh: run the HTTP request cases through objs-plain, objs-safe and objs-asan nginx and compare,
 # byte for byte, what each client gets back and what the access log says. Ordinary protocol use only,
 # all on 127.0.0.1. Covers static files, keepalive, pipelining, request bodies, subrequests (SSI and
-# auth_request), large header buffers, 400/404/405/413/500 paths and clients closing mid-request.
+# auth_request, and SSI made while a body is discarded), large header buffers, 400/404/405/413/500 paths and clients closing mid-request.
 # Prints one table row per case; exits nonzero on any difference, trap or ASan report.
 set -uo pipefail
 T=$(cd "$(dirname "$0")" && pwd); R=$(cd "$T/../.." && pwd)
@@ -42,6 +42,9 @@ http {
     location /guarded/ { auth_request /allow; alias $W/; }
     location /broken/ { auth_request /nothere; alias $W/; }
     location = /allow { }
+    # a POST to a static file is 405 after its body is discarded; the error page is an SSI page,
+    # so its include subrequests are made while the body is still being discarded
+    location /discard/ { alias $W/; error_page 405 = /ssi/page.shtml; }
   }
 }
 C
@@ -102,6 +105,9 @@ client() {
     authbroken) send $p "GET /broken/index.html HTTP/1.1\r\n${H}Connection: close\r\n\r\n" ;;
     authkeep)   send $p "GET /guarded/index.html HTTP/1.1\r\n${H}X-T: ak1\r\n\r\n" @0.2 \
                         "GET /ssi/page.shtml HTTP/1.1\r\n${H}X-T: ak2\r\nConnection: close\r\n\r\n" ;;
+    discardssi) send $p "POST /discard/index.html HTTP/1.1\r\n${H}Content-Length: 8\r\nX-T: ds\r\n\r\nabcd" @0.3 "efgh" @0.3 \
+                        "GET /index.html HTTP/1.1\r\n${H}X-T: ds2\r\nConnection: close\r\n\r\n" ;;
+    closediscard) send $p "POST /discard/index.html HTTP/1.1\r\n${H}Content-Length: 50\r\nX-T: dsc\r\n\r\nabcd" @0.3 "#" ;;
     closehdr)   send $p "GET /index.html HTTP/1.1\r\n${H}X-Par" @0.2 "#" ;;
     closebody)  send $p "POST /index.html HTTP/1.1\r\n${H}Content-Length: 50\r\nX-T: cb\r\n\r\nhalf" @0.2 "#" ;;
     closeline)  send $p "GET /ind" @0.2 "#" ;;
@@ -111,7 +117,7 @@ client() {
 }
 CASES="static big http10 keepalive idle pipelined split body chunked toolarge notfound badline nohost
  badte duphost longline longhdr pipelong hugehdr hugeline ssi authok authbroken authkeep closehdr
- closebody closeline closeidle timeout"
+ closebody closeline closeidle timeout discardssi closediscard"
 
 port=18300
 for v in $VARIANTS; do run $v $port; port=$((port+1)); done

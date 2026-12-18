@@ -12,16 +12,19 @@
  *   owned by c->pool and destroyed by ngx_http_close_connection.
  * - c->data is the ngx_http_connection_t (a block of c->pool) between
  *   requests and the active request during one. ngx_http_conn_hc() and
- *   ngx_http_conn_request() read it as a borrow of c, checked by the
- *   request's signature: any call later passed c (closing it, running posted
- *   requests, making a request) ends that borrow, so a request read from c
- *   cannot be used after the connection may have freed it.
+ *   ngx_http_conn_request() (ngx_http_safe.h) read it as a borrow of c,
+ *   checked by c itself: the request free clears the handle before the pool
+ *   goes, so the lookup is null afterwards and every caller tests it
+ *   (CVE-2026-137663). Any call later passed c (closing it, running posted
+ *   requests, making a request) ends that borrow.
  * - A request is the first block of its own pool (subrequests are blocks of
  *   their main request's pool). r->main, r->parent, r->header_in and every
  *   pointer read from r are borrows of r: a call passed r (finalize, close,
  *   terminate, post_action, ...) ends them, and they are read again after.
  *   What frees the main request is its count reaching zero, which the checker
- *   cannot see; the free itself is ngx_http_request_pool_free (trusted).
+ *   cannot see; the count drops only through ngx_http_main_unref, which
+ *   stops below zero, and the free itself is ngx_http_request_pool_free
+ *   (trusted).
  * - Functions that free a request and then still need its connection
  *   (closing the request, keepalive) take the connection and find the
  *   request from it, so the connection outlives what they free.
@@ -35,6 +38,7 @@
 #include <ngx_http.h>
 #include "ngx_safe_types.h"
 #include "ngx_safe_log.h"
+#include "ngx_http_safe.h"
 
 
 static void ngx_http_wait_request_handler(ngx_event_t *ev);
@@ -251,78 +255,21 @@ NGX_FIELD_AT_PTR_OF(ngx_http_headers_in_field, ngx_http_headers_in_t,
 
 
 /*
- * c->data as the active request. A request starts with its signature
- * ("HTTP"), which an ngx_http_connection_t (a pointer first) does not hold,
- * so a request read where c->data is the http connection (or the reverse)
- * aborts instead of being used as the wrong type. The result is a borrow of
- * c: the next call passed c ends it.
+ * An event of c found no live request: it was freed under the event (1.31.8
+ * read it anyway, CVE-2026-137663), or c is closed. Nothing of the request
+ * is read; an open connection is closed, as nothing can finish it.
  */
-__unsafe static ngx_http_request_t *
-ngx_http_conn_request(const ngx_connection_t *c)
+static void
+ngx_http_conn_no_request(ngx_connection_t *c)
 {
-    ngx_http_request_t  *r;
-
-    r = __unsafe_forge_single(ngx_http_request_t *, c->data);
-
-    if (r == NULL || r->signature != NGX_HTTP_MODULE) {
-        ngx_abort();
+    if (c->fd == (ngx_socket_t) -1) {
+        return;
     }
 
-    return r;
-}
+    NGX_SAFE_LOG(NGX_LOG_ALERT, c->log, 0,
+                  "http event on a connection without a live request");
 
-
-/* c->data as the http connection, between requests; see above */
-__unsafe static ngx_http_connection_t *
-ngx_http_conn_hc(const ngx_connection_t *c)
-{
-    ngx_http_request_t  *r;
-
-    r = __unsafe_forge_single(ngx_http_request_t *, c->data);
-
-    if (r == NULL || r->signature == NGX_HTTP_MODULE) {
-        ngx_abort();
-    }
-
-    return __unsafe_forge_single(ngx_http_connection_t *, c->data);
-}
-
-
-/* the main request of c's active request: all requests of an HTTP/1
-   connection share one main request */
-static ngx_http_request_t *
-ngx_http_conn_main(const ngx_connection_t *c)
-{
-    return ngx_http_conn_request(c)->main;
-}
-
-
-/*
- * c->data = r (a request of c) or hc (c's http connection). c is const in the
- * ownership sense: the store frees and allocates nothing, what c->data
- * pointed to stays where it is.
- */
-__unsafe static void
-ngx_http_conn_set_request(const ngx_connection_t *c,
-    ngx_http_request_t *_Unchecked r)
-{
-    ((ngx_connection_t *) c)->data = r;
-}
-
-
-__unsafe static void
-ngx_http_conn_set_hc(const ngx_connection_t *c,
-    ngx_http_connection_t *_Unchecked hc)
-{
-    ((ngx_connection_t *) c)->data = hc;
-}
-
-
-/* whether r is the active request of c (only compared) */
-__unsafe static ngx_uint_t
-ngx_http_conn_is(const ngx_connection_t *c, const ngx_http_request_t *r)
-{
-    return c->data == r;
+    ngx_http_close_connection(c);
 }
 
 
@@ -2212,6 +2159,11 @@ ngx_http_process_request_line(ngx_event_t *rev)
     c = ngx_safe_event_connection(rev);
     r = ngx_http_conn_request(c);
 
+    if (r == NULL) {
+        ngx_http_conn_no_request(c);
+        return;
+    }
+
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, rev->log, 0,
                    "http process request line");
 
@@ -2536,6 +2488,11 @@ ngx_http_process_request_headers(ngx_event_t *rev)
     c = ngx_safe_event_connection(rev);
     r = ngx_http_conn_request(c);
 
+    if (r == NULL) {
+        ngx_http_conn_no_request(c);
+        return;
+    }
+
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, rev->log, 0,
                    "http process request header line");
 
@@ -2771,8 +2728,7 @@ ngx_http_read_request_header(ngx_http_request_t *r)
 
         if (ngx_handle_read_event(rev, 0) != NGX_OK) {
             c = ngx_safe_event_connection(rev);
-            ngx_http_close_request(ngx_http_conn_request(c),
-                                   NGX_HTTP_INTERNAL_SERVER_ERROR);
+            ngx_http_close_main_request(c, NGX_HTTP_INTERNAL_SERVER_ERROR);
             return NGX_ERROR;
         }
 
@@ -3734,6 +3690,11 @@ ngx_http_request_handler(ngx_event_t *ev)
     c = ngx_safe_event_connection(ev);
     r = ngx_http_conn_request(c);
 
+    if (r == NULL) {
+        ngx_http_conn_no_request(c);
+        return;
+    }
+
     ngx_http_log_current_request(c, r);
 
     ngx_log_debug2(NGX_LOG_DEBUG_HTTP, c->log, 0,
@@ -3780,6 +3741,12 @@ ngx_http_run_posted_requests(ngx_connection_t *c)
         }
 
         mr = ngx_http_conn_main(c);
+
+        if (mr == NULL) {
+            ngx_http_conn_no_request(c);
+            return;
+        }
+
         pr = mr->posted_requests;
 
         if (pr == NULL) {
@@ -3964,7 +3931,7 @@ ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
                 return;
             }
 
-            r->main->count--;
+            (void) ngx_http_main_unref(r->main);
 
             ngx_http_set_write_handler_to(r, ngx_http_request_empty_handler);
 
@@ -4096,6 +4063,11 @@ ngx_http_terminate_request(ngx_http_request_t *r, ngx_int_t rc)
         if (mr->blocked) {
             c = r->connection;
             ar = ngx_http_conn_request(c);
+
+            if (ar == NULL) {
+                ngx_http_conn_no_request(c);
+                return;
+            }
 
             ar->connection->error = 1;
             ngx_http_set_write_handler_to(ar, ngx_http_request_finalizer);
@@ -4503,14 +4475,20 @@ ngx_http_set_keepalive(ngx_connection_t *c)
     ngx_event_t               *rev, *wev;
     ngx_http_request_t        *r;
     ngx_http_connection_t     *hc;
-    ngx_http_connection_t     *_Unchecked hcu;
     ngx_http_core_loc_conf_t  *_Static clcf;
 
     r = ngx_http_conn_request(c);
 
+    if (r == NULL) {
+        ngx_http_conn_no_request(c);
+        return;
+    }
+
     if (r != r->main) {
         /* only the main request keeps a connection alive
            (ngx_http_finalize_connection) */
+        NGX_SAFE_LOG(NGX_LOG_ALERT, c->log, 0,
+                      "http keepalive of a subrequest");
         ngx_abort();
     }
 
@@ -4543,12 +4521,8 @@ ngx_http_set_keepalive(ngx_connection_t *c)
     /* guard against recursive call from ngx_http_finalize_connection() */
     r->keepalive = 0;
 
-    /* the http connection is a block of c's pool and outlives the request */
-    hcu = r->http_connection;
-
+    /* the free leaves c naming its http connection again */
     ngx_http_free_request(r, 0);
-
-    ngx_http_conn_set_hc(c, hcu);
 
     rev = c->read;
 
@@ -4844,6 +4818,11 @@ ngx_http_set_lingering_close(ngx_connection_t *c)
 
     r = ngx_http_conn_request(c);
 
+    if (r == NULL) {
+        ngx_http_conn_no_request(c);
+        return;
+    }
+
     clcf = ngx_http_loc_conf(r);
 
     if (r->lingering_time == 0) {
@@ -4876,7 +4855,7 @@ ngx_http_set_lingering_close(ngx_connection_t *c)
 
     if (ngx_handle_read_event(rev, 0) != NGX_OK) {
         c = ngx_safe_event_connection(rev);
-        ngx_http_close_request(ngx_http_conn_request(c), 0);
+        ngx_http_close_main_request(c, 0);
         return;
     }
 
@@ -4889,7 +4868,7 @@ ngx_http_set_lingering_close(ngx_connection_t *c)
     if (wev->active && (ngx_safe_event_flags() & NGX_USE_LEVEL_EVENT)) {
         if (ngx_safe_del_event(wev, NGX_WRITE_EVENT, 0) != NGX_OK) {
             c = ngx_safe_event_connection(wev);
-            ngx_http_close_request(ngx_http_conn_request(c), 0);
+            ngx_http_close_main_request(c, 0);
             return;
         }
     }
@@ -4899,7 +4878,7 @@ ngx_http_set_lingering_close(ngx_connection_t *c)
     if (ngx_shutdown_socket(c->fd, NGX_WRITE_SHUTDOWN) == -1) {
         ngx_safe_connection_error(c, ngx_socket_errno,
                                   ngx_shutdown_socket_n " failed");
-        ngx_http_close_request(ngx_http_conn_request(c), 0);
+        ngx_http_close_main_request(c, 0);
         return;
     }
 
@@ -4928,6 +4907,11 @@ ngx_http_lingering_close_handler(ngx_event_t *rev)
 
     c = ngx_safe_event_connection(rev);
     r = ngx_http_conn_request(c);
+
+    if (r == NULL) {
+        ngx_http_conn_no_request(c);
+        return;
+    }
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0,
                    "http lingering close handler");
@@ -4962,12 +4946,17 @@ ngx_http_lingering_close_handler(ngx_event_t *rev)
 
     if (ngx_handle_read_event(rev, 0) != NGX_OK) {
         c = ngx_safe_event_connection(rev);
-        ngx_http_close_request(ngx_http_conn_request(c), 0);
+        ngx_http_close_main_request(c, 0);
         return;
     }
 
     c = ngx_safe_event_connection(rev);
     r = ngx_http_conn_request(c);
+
+    if (r == NULL) {
+        ngx_http_conn_no_request(c);
+        return;
+    }
 
     clcf = ngx_http_loc_conf(r);
 
@@ -5073,7 +5062,7 @@ ngx_http_post_action(ngx_http_request_t *r)
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "post action: \"%V\"", &action);
 
-    r->main->count--;
+    (void) ngx_http_main_unref(r->main);
 
     r->http_version = NGX_HTTP_VERSION_9;
     r->header_only = 1;
@@ -5122,16 +5111,18 @@ ngx_http_close_main_request(ngx_connection_t *c, ngx_int_t rc)
 
     r = ngx_http_conn_main(c);
 
+    if (r == NULL) {
+        /* a reference dropped after its request was freed: c names no
+           request any more (ngx_http_free_request cleared it) */
+        NGX_SAFE_LOG(NGX_LOG_ALERT, c->log, 0,
+                      "http close of a request already freed");
+        ngx_abort();
+    }
+
     ngx_log_debug2(NGX_LOG_DEBUG_HTTP, c->log, 0,
                    "http request count:%d blk:%d", r->count, r->blocked);
 
-    if (r->count == 0) {
-        NGX_SAFE_LOG(NGX_LOG_ALERT, c->log, 0, "http request count is zero");
-    }
-
-    r->count--;
-
-    if (r->count || r->blocked) {
+    if (ngx_http_main_unref(r) || r->blocked) {
         return;
     }
 
@@ -5221,6 +5212,15 @@ ngx_http_free_request(ngx_http_request_t *r, ngx_int_t rc)
     r->connection->destroyed = 1;
 
     /*
+     * The handle goes before the pool: from here c names the http connection
+     * (a block of c->pool), so nothing of this request or of a subrequest in
+     * its pool is found from c again (1.31.8 left c->data on the freed
+     * request, CVE-2026-137663).
+     */
+
+    ngx_http_conn_set_hc(r->connection, r->http_connection);
+
+    /*
      * Setting r->pool to NULL will increase probability to catch double close
      * of request since the request object is allocated from its own pool.
      */
@@ -5273,6 +5273,9 @@ ngx_http_close_connection(ngx_connection_t *c)
 #if (NGX_STAT_STUB)
     (void) ngx_atomic_fetch_add(ngx_stat_active, -1);
 #endif
+
+    /* c->pool, with the http connection, goes: c names nothing any more */
+    c->http_request = 0;
 
     c->destroyed = 1;
 

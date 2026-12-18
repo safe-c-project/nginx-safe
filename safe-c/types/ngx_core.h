@@ -455,6 +455,10 @@ struct ngx_connection_s {
 
     unsigned            ktls_recv:1;
 
+    /* http: c->data is a live request (not the http connection); cleared
+       by the request free before its pool is destroyed */
+    unsigned            http_request:1;
+
 #if (NGX_THREADS || NGX_COMPAT)
     ngx_thread_task_t  *_Nullable sendfile_task;
 #endif
