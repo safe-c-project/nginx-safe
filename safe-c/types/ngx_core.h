@@ -16,6 +16,30 @@ typedef struct {
     u_char     *__counted_by(len) data;
 } ngx_str_t;
 
+/* from ngx_string.h: data holds len bytes. A bound cannot name a bit-field, so
+   data is _Unchecked: checked code follows it only through ngx_safe_var_data
+   (ngx_safe_types.h), which bounds it by len, and sets it only with its len,
+   through ngx_safe_var_set. __unsafe_indexable and not single: a single pointer needs one
+   byte, and a value may have none (storing an empty value into one traps). */
+typedef struct {
+    unsigned    len:28;
+
+    unsigned    valid:1;
+    unsigned    no_cacheable:1;
+    unsigned    not_found:1;
+    unsigned    escape:1;
+
+    u_char     *__unsafe_indexable _Unchecked _Nullable data;
+} ngx_variable_value_t;
+
+/* from ngx_hash.h: value is whatever the hash keeps for the key (a variable for
+   variables_keys); a user of the hash says what, in a small __unsafe function */
+typedef struct {
+    ngx_str_t         key;
+    ngx_uint_t        key_hash;
+    void             *_Unchecked _Nullable value;
+} ngx_hash_key_t;
+
 /* pos..last is the data; start..end the whole buffer. A file buffer (in_file) leaves
    both pairs null, so each pair is nullable together. */
 struct ngx_buf_s {
@@ -211,4 +235,30 @@ ngx_array_t *_Nullable _In_pool ngx_array_create(ngx_pool_t *p, ngx_uint_t n, si
 ngx_int_t ngx_parse_url(ngx_pool_t *pool, ngx_url_t *u);
 ngx_int_t ngx_parse_addr(ngx_pool_t *pool, ngx_addr_t *addr, u_char *__counted_by(len) text, size_t len);
 void ngx_inet_set_port(struct sockaddr *sa, in_port_t port);
+
+/* as nginx declares them, with the bounds they keep: they free nothing and keep no pointer
+   they are passed; a name with no bytes may be null */
+ngx_int_t ngx_strncasecmp(u_char *__counted_by(n) s1, u_char *__counted_by(n) s2, size_t n);
+void ngx_strlow(u_char *__counted_by(n) dst, u_char *__counted_by(n) src, size_t n);
+u_char *ngx_hex_dump(u_char *__counted_by(len * 2) dst, u_char *__counted_by(len) src, size_t len);
+void *_Nullable ngx_hash_find(ngx_hash_t *hash, ngx_uint_t key, u_char *__counted_by(len) name,
+    size_t len);
+void *_Nullable ngx_hash_find_combined(ngx_hash_combined_t *hash, ngx_uint_t key,
+    u_char *_Nullable __counted_by(len) name, size_t len);
+ngx_uint_t ngx_hash_key(u_char *__counted_by(len) data, size_t len);
+ngx_uint_t ngx_hash_strlow(u_char *_Nullable __counted_by(n) dst, u_char *__counted_by(n) src,
+    size_t n);
+uint64_t ngx_siphash(uint64_t k0, uint64_t k1, u_char *__counted_by(len) data, size_t len);
+ssize_t ngx_parse_size(ngx_str_t *line);
+in_port_t ngx_inet_get_port(struct sockaddr *sa);
+/* s is null to only fill c->local_sockaddr */
+ngx_int_t ngx_connection_local_sockaddr(ngx_connection_t *c, ngx_str_t *_Nullable s,
+    ngx_uint_t port);
+/* value points into c->proxy_protocol */
+ngx_int_t ngx_proxy_protocol_get_tlv(ngx_connection_t *c, ngx_str_t *name, ngx_str_t *value);
+/* writes the 29 bytes of "Mon, 28 Sep 1970 06:00:00 GMT" */
+u_char *ngx_http_time(u_char *__counted_by(29) buf, time_t t);
+/* name->data may be set to a block of pool */
+ngx_int_t ngx_get_full_name(ngx_pool_t *pool, ngx_str_t *prefix, ngx_str_t *name);
+
 #endif

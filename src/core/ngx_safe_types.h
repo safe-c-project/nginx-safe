@@ -92,11 +92,12 @@ name##_push(ngx_array_t *a)                                                   \
     return __unsafe_forge_single(T *, ngx_array_push(a));                     \
 }                                                                             \
                                                                               \
-/* all nelts elements, for a loop */                                          \
+/* all nelts elements, for a loop; an array of a zeroed conf that was never   \
+   made (size 0) has none */                                                  \
 __unsafe NGX_SAFE_FN T *__bidi_indexable                                      \
 name##_elts(const ngx_array_t *a)                                             \
 {                                                                             \
-    if (a->size != sizeof(T)) {                                               \
+    if (a->size != sizeof(T) && (a->size != 0 || a->nelts != 0)) {            \
         ngx_abort();                                                          \
     }                                                                         \
                                                                               \
@@ -390,7 +391,7 @@ ngx_safe_cstr_bytes(u_char *p)
 /*
  * ngx_str_t has no pool mark, so storing a pool block in one is not followed:
  * data must be a block of the pool that holds s (or of one that outlives it),
- * or a string literal. Every caller says which.
+ * a string literal, or an array that outlives s. Every caller says which.
  */
 __unsafe static inline void
 ngx_safe_str_set(ngx_str_t *s, u_char *__counted_by(len) data, size_t len)
@@ -409,6 +410,21 @@ ngx_safe_str_shrink(ngx_str_t *s, size_t len)
         s->len = len;
         s->data = s->data;
     }
+}
+
+
+/*
+ * ngx_cpymem (ngx_copy): n bytes of src at p, returning the end of the copy.
+ * nginx's macro casts memcpy's void * result, which checked code refuses;
+ * here the copy and the step are both checked against p's bounds.
+ */
+static inline u_char *__bidi_indexable
+ngx_safe_cpymem(u_char *__bidi_indexable p, const void *__sized_by(n) src,
+    size_t n)
+{
+    ngx_memcpy(p, src, n);
+
+    return p + n;
 }
 
 
@@ -542,6 +558,33 @@ ngx_safe_connection_pool(ngx_connection_t *c)
 }
 
 
+/*
+ * A connection's addresses: the peer's is set when the connection is
+ * accepted, the local one by ngx_connection_local_sockaddr, and the PROXY
+ * protocol header (null without one) when it is read; all are blocks of the
+ * connection's pool.
+ */
+__unsafe static inline struct sockaddr *
+ngx_safe_connection_sockaddr(ngx_connection_t *c)
+{
+    return c->sockaddr;
+}
+
+
+__unsafe static inline struct sockaddr *
+ngx_safe_connection_local_sockaddr(ngx_connection_t *c)
+{
+    return c->local_sockaddr;
+}
+
+
+__unsafe static inline ngx_proxy_protocol_t *_Nullable
+ngx_safe_connection_proxy_protocol(ngx_connection_t *c)
+{
+    return c->proxy_protocol;
+}
+
+
 #define NGX_CONNECTION_DATA_OF(name, T)                                       \
                                                                               \
 __unsafe NGX_SAFE_FN T *                                                      \
@@ -607,7 +650,332 @@ ngx_safe_request_log(ngx_http_request_t *r)
     return r->connection->log;
 }
 
+
+/* ngx_http_core_module's confs, which most http files read */
+NGX_HTTP_CONF_OF(ngx_safe_http_core_main_conf, ngx_http_core_main_conf_t,
+                 ngx_http_core, main)
+NGX_HTTP_CONF_OF(ngx_safe_http_core_srv_conf, ngx_http_core_srv_conf_t,
+                 ngx_http_core, srv)
+NGX_HTTP_CONF_OF(ngx_safe_http_core_loc_conf, ngx_http_core_loc_conf_t,
+                 ngx_http_core, loc)
+
+
+/*
+ * Header lists. r->headers_in.headers, headers_out.headers and
+ * headers_out.trailers are lists of ngx_table_elt_t (ngx_list_init with
+ * sizeof(ngx_table_elt_t) in ngx_http_request.c, ngx_http_upstream.c and the
+ * subrequest code); only parts of those are passed here.
+ */
+__unsafe static inline ngx_table_elt_t *__bidi_indexable
+ngx_safe_header_part_elts(const ngx_list_part_t *part)
+{
+    return __unsafe_forge_bidi_indexable(ngx_table_elt_t *, part->elts,
+                                         part->nelts * sizeof(ngx_table_elt_t));
+}
+
+
+/* the next header of the same name; nginx links them as it reads them */
+__unsafe static inline ngx_table_elt_t *_Nullable
+ngx_safe_header_next(const ngx_table_elt_t *h)
+{
+    return h->next;
+}
+
+
+/*
+ * A variable's value. len is a bit-field, which a bound cannot name, so data
+ * is _Unchecked (safe-c/types/ngx_core.h): it is set here only together with
+ * a len that data has, and read back bounded by that len. The len is cut to
+ * its 28 bits as nginx's own assignment does; a shorter len stays in bounds.
+ */
+static inline void
+ngx_safe_var_set(ngx_variable_value_t *v, u_char *__counted_by(len) data,
+    size_t len)
+{
+    v->len = len;
+    v->valid = 1;
+    v->no_cacheable = 0;
+    v->not_found = 0;
+    v->data = data;
+}
+
+
+/*
+ * A value of its own in pool: it holds only the _Unchecked data, nothing a
+ * pool block may not hold.
+ */
+__unsafe static inline ngx_variable_value_t *_Nullable
+ngx_safe_var_alloc(ngx_pool_t *pool)
+{
+    return ngx_palloc(pool, sizeof(ngx_variable_value_t));
+}
+
+
+/*
+ * The same for read-only bytes, such as a string literal, which nginx keeps
+ * in the same u_char *; nothing writes through a value's data (a set handler
+ * copies the pointer into a string that is read, as nginx does).
+ */
+__unsafe static inline void
+ngx_safe_var_set_const(ngx_variable_value_t *v,
+    const u_char *__counted_by(len) data, size_t len)
+{
+    ngx_safe_var_set(v, __unsafe_forge_bidi_indexable(u_char *, data, len),
+                     len);
+}
+
+
+/* a string literal; "" text "" refuses anything else */
+#define ngx_safe_var_set_text(v, text)                                        \
+    ngx_safe_var_set_const(v, (const u_char *) "" text "",                    \
+                           sizeof(text) - 1)
+
+
+/* the value's len bytes; a not found or unset value has none */
+__unsafe static inline u_char *__bidi_indexable
+ngx_safe_var_data(const ngx_variable_value_t *v)
+{
+    if (v->data == NULL) {
+        return NULL;
+    }
+
+    return __unsafe_forge_bidi_indexable(u_char *, v->data, v->len);
+}
+
+
+/*
+ * The value as a string, its bytes not copied (s borrows them, as nginx's set
+ * handlers do; see ngx_safe_str_set). A value with no data is empty.
+ */
+static inline void
+ngx_safe_var_to_str(const ngx_variable_value_t *v, ngx_str_t *s)
+{
+    u_char  *data;
+
+    data = ngx_safe_var_data(v);
+
+    ngx_safe_str_set(s, data, data ? v->len : 0);
+}
+
+
+/*
+ * A variable's handlers are function pointer fields of nginx's struct, which
+ * checked code can neither store into nor call through; a handler passed in
+ * here is a function of this program named at the call, or one copied from
+ * another variable.
+ */
+__unsafe static inline ngx_int_t
+ngx_safe_http_variable_get(const ngx_http_variable_t *v, ngx_http_request_t *r,
+    ngx_http_variable_value_t *vv, uintptr_t data)
+{
+    return v->get_handler(r, vv, data);
+}
+
+
+__unsafe static inline ngx_uint_t
+ngx_safe_http_variable_has_get(const ngx_http_variable_t *v)
+{
+    return v->get_handler != NULL;
+}
+
+
+__unsafe static inline void
+ngx_safe_http_variable_set_get(ngx_http_variable_t *v,
+    ngx_http_get_variable_pt _Nullable h)
+{
+    v->get_handler = h;
+}
+
+
+__unsafe static inline void
+ngx_safe_http_variable_set_set(ngx_http_variable_t *v,
+    ngx_http_set_variable_pt _Nullable h)
+{
+    v->set_handler = h;
+}
+
+
+
+__unsafe static inline void
+ngx_safe_http_variable_copy_get(ngx_http_variable_t *dst,
+    const ngx_http_variable_t *src)
+{
+    dst->get_handler = src->get_handler;
+}
+
+
+/*
+ * A prefix variable's get handler ($http_*, $cookie_*, $arg_*) is passed the
+ * whole name as data, the address of an ngx_str_t: ngx_http_get_variable
+ * passes the name it was given and ngx_http_variables_init_vars the indexed
+ * variable's own name, and both outlive the call; the result is tied to r,
+ * as the handler that reads it runs for r.
+ */
+__unsafe static inline ngx_str_t *
+ngx_safe_http_variable_name(ngx_http_request_t *r, uintptr_t data)
+{
+    return __unsafe_forge_single(ngx_str_t *, data);
+}
+
+
+/*
+ * The cycle that serves r: a worker keeps its cycle (a reload starts new
+ * workers), and a cycle outlives its connections.
+ */
+__unsafe static inline ngx_cycle_t *
+ngx_safe_http_request_cycle(ngx_http_request_t *r)
+{
+    return (ngx_cycle_t *) ngx_cycle;
+}
 #endif
+
+
+/*
+ * A field of type T at offset in a struct S, for tables that name a field by
+ * offsetof (nginx's variables do, in their data). The offset is checked to
+ * lie inside S; that the field there is a T is the table's offsetof.
+ */
+#define NGX_FIELD_AT_OF(name, S, T)                                           \
+                                                                              \
+__unsafe NGX_SAFE_FN T *                                                      \
+name(S *s, uintptr_t offset)                                                  \
+{                                                                             \
+    if (offset > sizeof(S) - sizeof(T)) {                                     \
+        ngx_abort();                                                          \
+    }                                                                         \
+                                                                              \
+    return __unsafe_forge_single(T *, (char *__unsafe_indexable) s + offset); \
+}
+
+
+/* the same for a field that is a pointer, read by value */
+#define NGX_FIELD_AT_PTR_OF(name, S, T)                                       \
+                                                                              \
+__unsafe NGX_SAFE_FN T *_Nullable                                             \
+name(S *s, uintptr_t offset)                                                  \
+{                                                                             \
+    if (offset > sizeof(S) - sizeof(T *)) {                                   \
+        ngx_abort();                                                          \
+    }                                                                         \
+                                                                              \
+    return *__unsafe_forge_single(T *__single *,                              \
+                (char *__unsafe_indexable) s + offset);                       \
+}
+
+
+/* nginx's globals that only the event loop's thread changes (the cached
+   time, the pid) */
+__unsafe static inline ngx_time_t
+ngx_safe_timeofday(void)
+{
+    return *ngx_timeofday();
+}
+
+
+static inline ngx_msec_t
+ngx_safe_current_msec(void)
+{
+    __unsafe {
+        return ngx_current_msec;
+    }
+}
+
+
+static inline ngx_pid_t
+ngx_safe_pid(void)
+{
+    __unsafe {
+        return ngx_pid;
+    }
+}
+
+
+/*
+ * The cached log times point into slots that ngx_time_update rewrites; copy
+ * the bytes before the next event. The strings are volatile, read a field at
+ * a time (ClangIR cannot copy a volatile struct).
+ */
+__unsafe static inline ngx_str_t
+ngx_safe_cached_str(volatile ngx_str_t *v)
+{
+    size_t      len;
+    ngx_str_t   s;
+
+    len = v->len;
+
+    s.len = len;
+    s.data = __unsafe_forge_bidi_indexable(u_char *, v->data, len);
+
+    return s;
+}
+
+
+static inline ngx_str_t
+ngx_safe_cached_http_log_time(void)
+{
+    __unsafe {
+        return ngx_safe_cached_str(&ngx_cached_http_log_time);
+    }
+}
+
+
+static inline ngx_str_t
+ngx_safe_cached_http_log_iso8601(void)
+{
+    __unsafe {
+        return ngx_safe_cached_str(&ngx_cached_http_log_iso8601);
+    }
+}
+
+
+/*
+ * A connection's address by family: nginx allocates each sockaddr with the
+ * socklen of its family (ngx_event_accept, ngx_connection_local_sockaddr),
+ * so one whose sa_family is AF_INET (AF_INET6) is a whole sockaddr_in
+ * (sockaddr_in6). The family is checked here.
+ */
+__unsafe static inline struct sockaddr_in *
+ngx_safe_sockaddr_in(struct sockaddr *sa)
+{
+    if (sa->sa_family != AF_INET) {
+        ngx_abort();
+    }
+
+    return __unsafe_forge_single(struct sockaddr_in *, sa);
+}
+
+
+/* the 4 bytes of sin's address, in network order */
+__unsafe static inline u_char *__bidi_indexable
+ngx_safe_sockaddr_in_bytes(struct sockaddr_in *sin)
+{
+    return __unsafe_forge_bidi_indexable(u_char *, &sin->sin_addr,
+                                         sizeof(in_addr_t));
+}
+
+
+#if (NGX_HAVE_INET6)
+__unsafe static inline struct sockaddr_in6 *
+ngx_safe_sockaddr_in6(struct sockaddr *sa)
+{
+    if (sa->sa_family != AF_INET6) {
+        ngx_abort();
+    }
+
+    return __unsafe_forge_single(struct sockaddr_in6 *, sa);
+}
+#endif
+
+
+/* random(), seeded per worker by ngx_worker_process_init; a worker's events
+   run on one thread */
+static inline long
+ngx_safe_random(void)
+{
+    __unsafe {
+        return ngx_random();
+    }
+}
 
 
 #ifdef _NGX_MAIL_H_INCLUDED_

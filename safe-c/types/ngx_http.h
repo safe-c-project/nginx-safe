@@ -10,6 +10,167 @@
 #include_next <ngx_http.h>
 #pragma clang safe_c types
 
+/* from ngx_http_request.h: a header the request has not got (or the response not set) is
+   null, as are the parts of a body not read yet */
+typedef struct {
+    ngx_list_t                        headers;
+    ngx_uint_t                        count;
+
+    ngx_table_elt_t                  *_Nullable host;
+    ngx_table_elt_t                  *_Nullable connection;
+    ngx_table_elt_t                  *_Nullable if_modified_since;
+    ngx_table_elt_t                  *_Nullable if_unmodified_since;
+    ngx_table_elt_t                  *_Nullable if_match;
+    ngx_table_elt_t                  *_Nullable if_none_match;
+    ngx_table_elt_t                  *_Nullable user_agent;
+    ngx_table_elt_t                  *_Nullable referer;
+    ngx_table_elt_t                  *_Nullable content_length;
+    ngx_table_elt_t                  *_Nullable content_range;
+    ngx_table_elt_t                  *_Nullable content_type;
+
+    ngx_table_elt_t                  *_Nullable range;
+    ngx_table_elt_t                  *_Nullable if_range;
+
+    ngx_table_elt_t                  *_Nullable transfer_encoding;
+    ngx_table_elt_t                  *_Nullable te;
+    ngx_table_elt_t                  *_Nullable expect;
+    ngx_table_elt_t                  *_Nullable upgrade;
+
+#if (NGX_HTTP_GZIP || NGX_HTTP_HEADERS)
+    ngx_table_elt_t                  *_Nullable accept_encoding;
+    ngx_table_elt_t                  *_Nullable via;
+#endif
+
+    ngx_table_elt_t                  *_Nullable authorization;
+    ngx_table_elt_t                  *_Nullable proxy_authorization;
+
+    ngx_table_elt_t                  *_Nullable keep_alive;
+
+#if (NGX_HTTP_X_FORWARDED_FOR)
+    ngx_table_elt_t                  *_Nullable x_forwarded_for;
+#endif
+
+#if (NGX_HTTP_REALIP)
+    ngx_table_elt_t                  *_Nullable x_real_ip;
+#endif
+
+#if (NGX_HTTP_HEADERS)
+    ngx_table_elt_t                  *_Nullable accept;
+    ngx_table_elt_t                  *_Nullable accept_language;
+#endif
+
+#if (NGX_HTTP_DAV)
+    ngx_table_elt_t                  *_Nullable depth;
+    ngx_table_elt_t                  *_Nullable destination;
+    ngx_table_elt_t                  *_Nullable overwrite;
+    ngx_table_elt_t                  *_Nullable date;
+#endif
+
+    ngx_table_elt_t                  *_Nullable cookie;
+
+    ngx_str_t                         user;
+    ngx_str_t                         passwd;
+
+    ngx_str_t                         server;
+    off_t                             content_length_n;
+    time_t                            keep_alive_n;
+
+    unsigned                          connection_type:2;
+    unsigned                          chunked:1;
+    unsigned                          multi:1;
+    unsigned                          multi_linked:1;
+    unsigned                          msie:1;
+    unsigned                          msie6:1;
+    unsigned                          opera:1;
+    unsigned                          gecko:1;
+    unsigned                          chrome:1;
+    unsigned                          safari:1;
+    unsigned                          konqueror:1;
+} ngx_http_headers_in_t;
+
+typedef struct {
+    ngx_list_t                        headers;
+    ngx_list_t                        trailers;
+
+    ngx_uint_t                        status;
+    ngx_str_t                         status_line;
+
+    ngx_table_elt_t                  *_Nullable server;
+    ngx_table_elt_t                  *_Nullable date;
+    ngx_table_elt_t                  *_Nullable content_length;
+    ngx_table_elt_t                  *_Nullable content_encoding;
+    ngx_table_elt_t                  *_Nullable location;
+    ngx_table_elt_t                  *_Nullable refresh;
+    ngx_table_elt_t                  *_Nullable last_modified;
+    ngx_table_elt_t                  *_Nullable content_range;
+    ngx_table_elt_t                  *_Nullable accept_ranges;
+    ngx_table_elt_t                  *_Nullable www_authenticate;
+    ngx_table_elt_t                  *_Nullable proxy_authenticate;
+    ngx_table_elt_t                  *_Nullable expires;
+    ngx_table_elt_t                  *_Nullable etag;
+
+    ngx_table_elt_t                  *_Nullable cache_control;
+    ngx_table_elt_t                  *_Nullable link;
+
+    ngx_str_t                        *_Nullable override_charset;
+
+    size_t                            content_type_len;
+    ngx_str_t                         content_type;
+    ngx_str_t                         charset;
+    u_char                           *_Nullable content_type_lowcase;
+    ngx_uint_t                        content_type_hash;
+
+    off_t                             content_length_n;
+    off_t                             content_offset;
+    time_t                            date_time;
+    time_t                            last_modified_time;
+} ngx_http_headers_out_t;
+
+typedef struct {
+    ngx_temp_file_t                  *_Nullable temp_file;
+    ngx_chain_t                      *_Nullable bufs;
+    ngx_buf_t                        *_Nullable buf;
+    off_t                             rest;
+    off_t                             received;
+    ngx_chain_t                      *_Nullable free;
+    ngx_chain_t                      *_Nullable busy;
+    ngx_http_chunked_t               *_Nullable chunked;
+    ngx_http_client_body_handler_pt   post_handler;
+    unsigned                          filter_need_buffering:1;
+    unsigned                          last_sent:1;
+    unsigned                          last_saved:1;
+} ngx_http_request_body_t;
+
+/* from ngx_http_core_module.h: variables_keys is null once ngx_http_variables_init_vars
+   has built variables_hash from it, and ports once the listen sockets are made */
+
+typedef struct {
+    ngx_array_t                servers;         /* ngx_http_core_srv_conf_t */
+
+    ngx_http_phase_engine_t    phase_engine;
+
+    ngx_hash_t                 headers_in_hash;
+
+    ngx_hash_t                 variables_hash;
+
+    ngx_array_t                variables;         /* ngx_http_variable_t */
+    ngx_array_t                prefix_variables;  /* ngx_http_variable_t */
+    ngx_uint_t                 ncaptures;
+
+    ngx_uint_t                 server_names_hash_max_size;
+    ngx_uint_t                 server_names_hash_bucket_size;
+
+    ngx_uint_t                 variables_hash_max_size;
+    ngx_uint_t                 variables_hash_bucket_size;
+
+    ngx_hash_keys_arrays_t    *_Nullable variables_keys;
+
+    ngx_array_t               *_Nullable ports;
+
+    ngx_http_phase_t           phases[NGX_HTTP_LOG_PHASE + 1];
+} ngx_http_core_main_conf_t;
+
+
 /* from ngx_http_request.h: pool is the request's pool, the one its _In_pool fields point into */
 struct ngx_http_request_s {
     uint32_t                          signature;         /* "HTTP" */
@@ -38,7 +199,7 @@ struct ngx_http_request_s {
     ngx_http_headers_in_t             headers_in;
     ngx_http_headers_out_t            headers_out;
 
-    ngx_http_request_body_t          *request_body;
+    ngx_http_request_body_t          *_Nullable request_body;
 
     time_t                            lingering_time;
     time_t                            start_sec;
@@ -245,7 +406,7 @@ struct ngx_http_request_s {
 ngx_int_t ngx_http_discard_request_body(ngx_http_request_t *r);
 /* the handler's calls, as nginx declares them: they free nothing the module
    passes; what they keep (the output chain, the open file) is pool memory of r */
-ngx_int_t ngx_http_arg(ngx_http_request_t *r, u_char *name, size_t len,
+ngx_int_t ngx_http_arg(ngx_http_request_t *r, u_char *__counted_by(len) name, size_t len,
     ngx_str_t *value);
 ngx_int_t ngx_http_set_disable_symlinks(ngx_http_request_t *r,
     ngx_http_core_loc_conf_t *clcf, ngx_str_t *path, ngx_open_file_info_t *of);
@@ -254,8 +415,28 @@ ngx_int_t ngx_http_set_content_type(ngx_http_request_t *r);
 ngx_int_t ngx_http_send_header(ngx_http_request_t *r);
 ngx_int_t ngx_http_output_filter(ngx_http_request_t *r, ngx_chain_t *chain);
 
+/* from ngx_http_variables.h: null on an error, or for a variable that is not
+   found; ngx_http_get_variable's prefix handlers keep no pointer to name */
+ngx_http_variable_t *_Nullable ngx_http_add_variable(ngx_conf_t *cf, ngx_str_t *name,
+    ngx_uint_t flags);
+ngx_http_variable_value_t *_Nullable ngx_http_get_indexed_variable(ngx_http_request_t *r,
+    ngx_uint_t index);
+ngx_http_variable_value_t *_Nullable ngx_http_get_flushed_variable(ngx_http_request_t *r,
+    ngx_uint_t index);
+ngx_http_variable_value_t *_Nullable ngx_http_get_variable(ngx_http_request_t *r,
+    ngx_str_t *name, ngx_uint_t key);
+void *_Nullable ngx_http_map_find(ngx_http_request_t *r, ngx_http_map_t *map,
+    ngx_str_t *match);
+/* null when no header holds the cookie; value points into a header */
+ngx_table_elt_t *_Nullable ngx_http_parse_cookie_lines(ngx_http_request_t *r,
+    ngx_table_elt_t *_Nullable headers, ngx_str_t *name, ngx_str_t *value);
+
 /* name->data is set to a block of r->pool, and the result is null or points into it */
 u_char *_Nullable ngx_http_map_uri_to_path(ngx_http_request_t *r, ngx_str_t *name,
     size_t *root_length, size_t reserved);
+
+
+/* fills r->headers_in.user and passwd from the Authorization header */
+ngx_int_t ngx_http_auth_basic_user(ngx_http_request_t *r);
 
 #endif
