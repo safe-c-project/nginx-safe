@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build one nginx variant into objs-<variant>: plain | asan | safe.
-# Only safe differs in one rule: ngx_http_mp4_module.c is compiled with -fsafe-c, nginx's
-# own headers passed as -isystem (trusted, like a library) plus safe-c/types (the types file).
+# Only safe differs in two rules: ngx_file.c and ngx_http_mp4_module.c are compiled with -fsafe-c,
+# nginx's own headers passed as -isystem (trusted, like a library) plus safe-c/types (the types file).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 V=${1:?plain|asan|safe}
@@ -26,13 +26,15 @@ if [ ! -f objs-$V/Makefile ]; then
   else
     auto/configure $CONF --builddir=objs-$V --with-cc=$CC >/dev/null
   fi
-  if [ $V = safe ]; then
-    # Rewrite the one compile rule for the mp4 module. -I becomes -isystem so nginx's
-    # headers are trusted declarations; safe-c/types holds the types file.
-    perl -0pi -e 's{\$\(CC\) -c \$\(CFLAGS\) \$\(CORE_INCS\) \$\(HTTP_INCS\) \\\n(\t\t-o objs-safe/src/http/modules/ngx_http_mp4_module\.o)}{\$(CC) -c \$(CFLAGS) -fsafe-c \$(SAFE_C_FLAGS) -I safe-c/types \$(subst -I ,-isystem ,\$(CORE_INCS) \$(HTTP_INCS)) \\\n$1}' objs-$V/Makefile
-    grep -q -- '-fsafe-c' objs-$V/Makefile || { echo "rule rewrite failed"; exit 1; }
-  fi
+fi
+if [ $V = safe ]; then
+  # Rewrite the compile rules of the Safe C files (once; the rewrite is idempotent). -I becomes
+  # -isystem so nginx's headers are trusted declarations; safe-c/types holds the types files.
+  perl -0pi -e 's{\$\(CC\) -c \$\(CFLAGS\) \$\(CORE_INCS\) \$\(HTTP_INCS\) \\\n(\t\t-o objs-safe/src/http/modules/ngx_http_mp4_module\.o)}{\$(CC) -c \$(CFLAGS) -fsafe-c \$(SAFE_C_FLAGS) -I safe-c/types \$(subst -I ,-isystem ,\$(CORE_INCS) \$(HTTP_INCS)) \\\n$1}' objs-$V/Makefile
+  perl -0pi -e 's{\$\(CC\) -c \$\(CFLAGS\) \$\(CORE_INCS\) \\\n(\t\t-o objs-safe/src/core/ngx_file\.o)}{\$(CC) -c \$(CFLAGS) -fsafe-c \$(SAFE_C_FLAGS) -I safe-c/types \$(subst -I ,-isystem ,\$(CORE_INCS)) \\\n$1}' objs-$V/Makefile
+  [ $(grep -c -- '-fsafe-c' objs-$V/Makefile) = 2 ] || { echo "rule rewrite failed"; exit 1; }
 fi
 # Ownership is off for this file: nginx keeps pool memory in struct fields (see PORT.md).
 SAFE_C_FLAGS=${SAFE_C_FLAGS--mllvm -safe-c-ownership=false}
-make -j8 -f objs-$V/Makefile SAFE_C_FLAGS="$SAFE_C_FLAGS"
+# CC on the command line so a changed SAFECC takes effect without configuring again.
+make -j8 -f objs-$V/Makefile CC="$CC" SAFE_C_FLAGS="$SAFE_C_FLAGS"
