@@ -143,6 +143,82 @@ void *_Nullable _In_pool ngx_pnalloc(ngx_pool_t *pool, size_t size) __attribute_
 void *_Nullable _In_pool _Zeroed ngx_pcalloc(ngx_pool_t *pool, size_t size) __attribute__((malloc, alloc_size(2)));
 /* ngx_alloc is malloc with a log message on failure; ngx_free is free */
 void *_Owned _Nullable ngx_alloc(size_t size, ngx_log_t *log) __attribute__((malloc, alloc_size(1)));
+/* from ngx_inet.h, unchanged: an address; sockaddr is a block of the pool it was made in */
+typedef struct {
+    struct sockaddr          *sockaddr;
+    socklen_t                 socklen;
+    ngx_str_t                 name;
+} ngx_addr_t;
+
+/* from ngx_inet.h: ngx_parse_url fills it; addrs (blocks of the pool) and err (a literal)
+   are read by accessors */
+typedef struct {
+    ngx_str_t                 url;
+    ngx_str_t                 host;
+    ngx_str_t                 port_text;
+    ngx_str_t                 uri;
+
+    in_port_t                 port;
+    in_port_t                 default_port;
+    in_port_t                 last_port;
+    int                       family;
+
+    unsigned                  listen:1;
+    unsigned                  uri_part:1;
+    unsigned                  no_resolve:1;
+
+    unsigned                  no_port:1;
+    unsigned                  wildcard:1;
+
+    socklen_t                 socklen;
+    ngx_sockaddr_t            sockaddr;
+
+    ngx_addr_t               *_Unchecked _Nullable addrs;
+    ngx_uint_t                naddrs;
+
+    char                     *_Unchecked _Nullable err;
+} ngx_url_t;
+
+/* from ngx_module.h: a module's static description. ctx is the module type's context
+   struct (a static of the module), kept for its value: only nginx's own code (the module
+   type's) reads it, as that type. name, signature and commands are statics too. */
+struct ngx_module_s {
+    ngx_uint_t            ctx_index;
+    ngx_uint_t            index;
+
+    char                 *_Static _Nullable name;
+
+    ngx_uint_t            spare0;
+    ngx_uint_t            spare1;
+
+    ngx_uint_t            version;
+    const char           *_Static signature;
+
+    const void           *_Unchecked ctx;
+    ngx_command_t        *_Static _Nullable commands;
+    ngx_uint_t            type;
+
+    ngx_int_t           (*init_master)(ngx_log_t *log);
+
+    ngx_int_t           (*init_module)(ngx_cycle_t *cycle);
+
+    ngx_int_t           (*init_process)(ngx_cycle_t *cycle);
+    ngx_int_t           (*init_thread)(ngx_cycle_t *cycle);
+    void                (*exit_thread)(ngx_cycle_t *cycle);
+    void                (*exit_process)(ngx_cycle_t *cycle);
+
+    void                (*exit_master)(ngx_cycle_t *cycle);
+
+    uintptr_t             spare_hook0;
+    uintptr_t             spare_hook1;
+    uintptr_t             spare_hook2;
+    uintptr_t             spare_hook3;
+    uintptr_t             spare_hook4;
+    uintptr_t             spare_hook5;
+    uintptr_t             spare_hook6;
+    uintptr_t             spare_hook7;
+};
+
 /* a pool owns its blocks; destroying it frees them all */
 ngx_pool_t *_Owned _Nullable ngx_create_pool(size_t size, ngx_log_t *log);
 void ngx_destroy_pool(ngx_pool_t *_Owned pool);
@@ -157,6 +233,8 @@ void ngx_create_hashed_filename(ngx_path_t *path, u_char *__counted_by(len) file
 /* conf handlers return NGX_CONF_OK (null), NGX_CONF_ERROR or a static message */
 char *_Nullable ngx_conf_set_path_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 char *_Nullable ngx_conf_set_access_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+char *_Nullable ngx_conf_set_msec_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+char *_Nullable ngx_conf_set_flag_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 /* from ngx_file.h. data is the owning module's and only compared; conf_file is
    the configuration file name, read only by log messages */
 typedef struct {
@@ -247,6 +325,10 @@ void ngx_inet_set_port(struct sockaddr *sa, in_port_t port);
 /* as nginx declares them, with the bounds they keep: they free nothing and keep no pointer
    they are passed; a name with no bytes may be null */
 ngx_int_t ngx_strncasecmp(u_char *__counted_by(n) s1, u_char *__counted_by(n) s2, size_t n);
+/* with dst null, counts the bytes to escape; else writes them escaped into dst, which has
+   size + 2 * that count bytes */
+uintptr_t ngx_escape_uri(u_char *_Nullable dst, u_char *__counted_by(size) src, size_t size,
+    ngx_uint_t type);
 void ngx_strlow(u_char *__counted_by(n) dst, u_char *__counted_by(n) src, size_t n);
 u_char *ngx_hex_dump(u_char *__counted_by(len * 2) dst, u_char *__counted_by(len) src, size_t len);
 void *_Nullable ngx_hash_find(ngx_hash_t *hash, ngx_uint_t key, u_char *__counted_by(len) name,

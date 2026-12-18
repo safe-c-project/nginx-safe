@@ -446,8 +446,8 @@ ngx_safe_buf_set_data(ngx_buf_t *b, size_t pos, size_t last)
  * stored in a u_char *, which is refused; the bytes are a static array here.
  */
 #define NGX_SAFE_STATIC_STR(name, text)                                       \
-    static u_char  name##_bytes[] = text;                                     \
-    static ngx_str_t  name = { sizeof(text) - 1, name##_bytes }
+    __unsafe static u_char  name##_bytes[] = text;                            \
+    __unsafe static ngx_str_t  name = { sizeof(text) - 1, name##_bytes }
 
 
 /*

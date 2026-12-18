@@ -195,12 +195,29 @@ typedef struct {
     ngx_uint_t              proxy_protocol;  /* unsigned  proxy_protocol:2; */
 } ngx_mail_proxy_ctx_t;
 
+/* from ngx_mail.h: a mail module's context, a static struct of the module; protocol is
+   a protocol module's static struct */
+typedef struct {
+    ngx_mail_protocol_t        *_Static _Nullable protocol;
+
+    void                       *(*create_main_conf)(ngx_conf_t *cf);
+    char                       *(*init_main_conf)(ngx_conf_t *cf, void *conf);
+
+    void                       *(*create_srv_conf)(ngx_conf_t *cf);
+    char                       *(*merge_srv_conf)(ngx_conf_t *cf, void *prev,
+                                                  void *conf);
+} ngx_mail_module_t;
+
 /* they free nothing and keep no pointer they are passed */
 void ngx_close_connection(ngx_connection_t *c);
 void ngx_encode_base64(ngx_str_t *dst, ngx_str_t *src);
 ngx_int_t ngx_decode_base64(ngx_str_t *dst, ngx_str_t *src);
 ngx_int_t ngx_mail_realip_handler(ngx_mail_session_t *s);
 /* they may close c, which frees its session */
+void ngx_mail_close_connection(ngx_connection_t *c);
+void ngx_mail_internal_server_error(ngx_connection_t *c);
+void ngx_mail_session_internal_server_error(ngx_mail_session_t *s);
+void ngx_mail_send(ngx_event_t *wev);
 void ngx_mail_auth_http_init(ngx_connection_t *c);
 void ngx_mail_proxy_init(ngx_connection_t *c, ngx_addr_t *peer);
 /* prefix has len bytes */

@@ -10,10 +10,12 @@
 #include <ngx_event.h>
 #include <ngx_event_connect.h>
 #include <ngx_mail.h>
+#include "ngx_mail_safe.h"
 
 
+/* peer, headers and file are configuration blocks, read by accessors */
 typedef struct {
-    ngx_addr_t                     *peer;
+    ngx_addr_t                     *_Unchecked _Nullable peer;
 
     ngx_msec_t                      timeout;
     ngx_flag_t                      pass_client_cert;
@@ -22,31 +24,38 @@ typedef struct {
     ngx_str_t                       uri;
     ngx_str_t                       header;
 
-    ngx_array_t                    *headers;
+    ngx_array_t                    *_Unchecked _Nullable headers;
 
-    u_char                         *file;
+    u_char                         *_Unchecked file;
     ngx_uint_t                      line;
 } ngx_mail_auth_http_conf_t;
 
 
 typedef struct ngx_mail_auth_http_ctx_s  ngx_mail_auth_http_ctx_t;
 
-typedef void (*ngx_mail_auth_http_handler_pt)(ngx_mail_session_t *s,
-    ngx_mail_auth_http_ctx_t *ctx);
+/* c is the client connection */
+typedef void (*ngx_mail_auth_http_handler_pt)(ngx_connection_t *c);
 
+/*
+ * The request's state: a block of its own pool, ctx->pool, which nothing
+ * outside it can own (the session is a block of the client's pool). request
+ * and response are blocks of that pool. A header is found as offsets into
+ * response->start, not pointers into it. addr, port and errmsg point into
+ * the response; err and errcode into the client's pool or a static string.
+ */
 struct ngx_mail_auth_http_ctx_s {
-    ngx_buf_t                      *request;
-    ngx_buf_t                      *response;
+    ngx_buf_t                      *_Unchecked request;
+    ngx_buf_t                      *_Unchecked _Nullable response;
     ngx_peer_connection_t           peer;
 
     ngx_mail_auth_http_handler_pt   handler;
 
     ngx_uint_t                      state;
 
-    u_char                         *header_name_start;
-    u_char                         *header_name_end;
-    u_char                         *header_start;
-    u_char                         *header_end;
+    size_t                          header_name_start;
+    size_t                          header_name_end;
+    size_t                          header_start;
+    size_t                          header_end;
 
     ngx_str_t                       addr;
     ngx_str_t                       port;
@@ -56,35 +65,38 @@ struct ngx_mail_auth_http_ctx_s {
 
     time_t                          sleep;
 
-    ngx_pool_t                     *pool;
+    ngx_pool_t                     *_Unchecked pool;
 };
 
 
 static void ngx_mail_auth_http_write_handler(ngx_event_t *wev);
 static void ngx_mail_auth_http_read_handler(ngx_event_t *rev);
-static void ngx_mail_auth_http_ignore_status_line(ngx_mail_session_t *s,
-    ngx_mail_auth_http_ctx_t *ctx);
-static void ngx_mail_auth_http_process_headers(ngx_mail_session_t *s,
-    ngx_mail_auth_http_ctx_t *ctx);
+static void ngx_mail_auth_http_ignore_status_line(ngx_connection_t *c);
+static void ngx_mail_auth_http_process_headers(ngx_connection_t *c);
 static void ngx_mail_auth_sleep_handler(ngx_event_t *rev);
-static ngx_int_t ngx_mail_auth_http_parse_header_line(ngx_mail_session_t *s,
+static ngx_int_t ngx_mail_auth_http_parse_header_line(
     ngx_mail_auth_http_ctx_t *ctx);
 static void ngx_mail_auth_http_block_read(ngx_event_t *rev);
 static void ngx_mail_auth_http_dummy_handler(ngx_event_t *ev);
-static ngx_buf_t *ngx_mail_auth_http_create_request(ngx_mail_session_t *s,
-    ngx_pool_t *pool, ngx_mail_auth_http_conf_t *ahcf);
+static ngx_buf_t *_Nullable ngx_mail_auth_http_create_request(
+    ngx_pool_t *pool, ngx_connection_t *c);
 static ngx_int_t ngx_mail_auth_http_escape(ngx_pool_t *pool, ngx_str_t *text,
     ngx_str_t *escaped);
 
-static void *ngx_mail_auth_http_create_conf(ngx_conf_t *cf);
-static char *ngx_mail_auth_http_merge_conf(ngx_conf_t *cf, void *parent,
-    void *child);
-static char *ngx_mail_auth_http(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
-static char *ngx_mail_auth_http_header(ngx_conf_t *cf, ngx_command_t *cmd,
+static void *_Nullable ngx_mail_auth_http_create_conf(ngx_conf_t *cf);
+static char *_Nullable ngx_mail_auth_http_merge_conf(ngx_conf_t *cf,
+    void *parent, void *child);
+static char *_Nullable ngx_mail_auth_http(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
+static char *_Nullable ngx_mail_auth_http_header(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
 
 
-static ngx_command_t  ngx_mail_auth_http_commands[] = {
+/*
+ * The module's tables and strings: nginx writes them only while it reads the
+ * configuration (ctx_index), and each worker is one thread.
+ */
+__unsafe static ngx_command_t  ngx_mail_auth_http_commands[] = {
 
     { ngx_string("auth_http"),
       NGX_MAIL_MAIN_CONF|NGX_MAIL_SRV_CONF|NGX_CONF_TAKE1,
@@ -118,7 +130,7 @@ static ngx_command_t  ngx_mail_auth_http_commands[] = {
 };
 
 
-static ngx_mail_module_t  ngx_mail_auth_http_module_ctx = {
+__unsafe static ngx_mail_module_t  ngx_mail_auth_http_module_ctx = {
     NULL,                                  /* protocol */
 
     NULL,                                  /* create main configuration */
@@ -129,7 +141,7 @@ static ngx_mail_module_t  ngx_mail_auth_http_module_ctx = {
 };
 
 
-ngx_module_t  ngx_mail_auth_http_module = {
+__unsafe ngx_module_t  ngx_mail_auth_http_module = {
     NGX_MODULE_V1,
     &ngx_mail_auth_http_module_ctx,        /* module context */
     ngx_mail_auth_http_commands,           /* module directives */
@@ -145,88 +157,317 @@ ngx_module_t  ngx_mail_auth_http_module = {
 };
 
 
-static ngx_str_t   ngx_mail_auth_http_method[] = {
-    ngx_string("plain"),
-    ngx_string("plain"),
-    ngx_string("plain"),
-    ngx_string("apop"),
-    ngx_string("cram-md5"),
-    ngx_string("external"),
-    ngx_string("none")
+__unsafe static u_char  ngx_mail_auth_http_plain[] = "plain";
+__unsafe static u_char  ngx_mail_auth_http_apop[] = "apop";
+__unsafe static u_char  ngx_mail_auth_http_cram_md5[] = "cram-md5";
+__unsafe static u_char  ngx_mail_auth_http_external[] = "external";
+__unsafe static u_char  ngx_mail_auth_http_none[] = "none";
+
+__unsafe static ngx_str_t   ngx_mail_auth_http_method[] = {
+    { 5, ngx_mail_auth_http_plain },
+    { 5, ngx_mail_auth_http_plain },
+    { 5, ngx_mail_auth_http_plain },
+    { 4, ngx_mail_auth_http_apop },
+    { 8, ngx_mail_auth_http_cram_md5 },
+    { 8, ngx_mail_auth_http_external },
+    { 4, ngx_mail_auth_http_none }
 };
 
-static ngx_str_t   ngx_mail_smtp_errcode = ngx_string("535 5.7.0");
-
-
-void
-ngx_mail_auth_http_init(ngx_mail_session_t *s)
+/* the Auth-Method of s->auth_method, a 3-bit field: the table has its 7 values */
+static ngx_str_t
+ngx_mail_auth_http_method_name(ngx_uint_t m)
 {
-    ngx_int_t                   rc;
-    ngx_pool_t                 *pool;
-    ngx_mail_auth_http_ctx_t   *ctx;
-    ngx_mail_auth_http_conf_t  *ahcf;
+    return ngx_mail_auth_http_method[m];
+}
 
-    s->connection->log->action = "in http auth state";
+NGX_SAFE_STATIC_STR(ngx_mail_smtp_errcode, "535 5.7.0");
+NGX_SAFE_STATIC_STR(ngx_mail_auth_http_localhost, "localhost");
+NGX_SAFE_STATIC_STR(ngx_mail_auth_http_root, "/");
 
-    pool = ngx_create_pool(2048, s->connection->log);
-    if (pool == NULL) {
-        ngx_mail_session_internal_server_error(s);
-        return;
+
+NGX_MAIL_CONF_OF(ngx_mail_auth_http_conf, ngx_mail_auth_http_conf_t,
+                 ngx_mail_auth_http, srv)
+NGX_CONF_OF(ngx_mail_auth_http_conf_of, ngx_mail_auth_http_conf_t)
+
+
+/*
+ * s->ctx[] holds each module's context, ngx_mail_max_module of them; this
+ * module's is the request state, or null before the first request and once
+ * its pool is destroyed (nginx left the freed pointer there)
+ */
+__unsafe static ngx_mail_auth_http_ctx_t *_Nullable
+ngx_mail_auth_http_get_ctx(const ngx_mail_session_t *s)
+{
+    return ((void **__unsafe_indexable) s->ctx)
+               [ngx_mail_auth_http_module.ctx_index];
+}
+
+
+/* moves the request state into the session's slot (null clears it) */
+__unsafe static void
+ngx_mail_auth_http_set_ctx(ngx_mail_session_t *s,
+    ngx_mail_auth_http_ctx_t *_Owned _Nullable ctx)
+{
+    ((void **__unsafe_indexable) s->ctx)[ngx_mail_auth_http_module.ctx_index]
+        = ctx;
+}
+
+
+/* the request state of a running request: its handlers run only while it is
+   set (each path that ends it closes the peer first); null stops here */
+static ngx_mail_auth_http_ctx_t *
+ngx_mail_auth_http_ctx(const ngx_mail_session_t *s)
+{
+    ngx_mail_auth_http_ctx_t  *_Nullable ctx;
+
+    ctx = ngx_mail_auth_http_get_ctx(s);
+
+    if (ctx == NULL) {
+        ngx_abort();
     }
+
+    return ctx;
+}
+
+
+/*
+ * A new request state in its own pool, which it keeps in ctx->pool: the
+ * pool-block rule refuses a struct with pointers (and ctx owns the pool it is
+ * in, which no type can say). On failure the pool is destroyed.
+ */
+__unsafe static ngx_mail_auth_http_ctx_t *_Owned _Nullable
+ngx_mail_auth_http_ctx_create(ngx_pool_t *_Owned pool)
+{
+    ngx_mail_auth_http_ctx_t  *ctx;
 
     ctx = ngx_pcalloc(pool, sizeof(ngx_mail_auth_http_ctx_t));
     if (ctx == NULL) {
         ngx_destroy_pool(pool);
-        ngx_mail_session_internal_server_error(s);
-        return;
+        return NULL;
     }
 
     ctx->pool = pool;
 
-    ahcf = ngx_mail_get_module_srv_conf(s, ngx_mail_auth_http_module);
+    return ctx;
+}
 
-    ctx->request = ngx_mail_auth_http_create_request(s, pool, ahcf);
-    if (ctx->request == NULL) {
+
+/* destroys a request state that was never set in the session */
+__unsafe static void
+ngx_mail_auth_http_ctx_destroy(ngx_mail_auth_http_ctx_t *_Owned ctx)
+{
+    ngx_destroy_pool(ctx->pool);
+}
+
+
+/*
+ * Ends the session's request: destroying ctx->pool frees ctx itself, so the
+ * slot is cleared first. Takes s non-const, so the checker ends every ctx
+ * the caller got from s.
+ */
+__unsafe static void
+ngx_mail_auth_http_free(ngx_mail_session_t *s)
+{
+    ngx_mail_auth_http_ctx_t  *_Nullable ctx;
+
+    ctx = ngx_mail_auth_http_get_ctx(s);
+    ngx_mail_auth_http_set_ctx(s, NULL);
+
+    if (ctx) {
         ngx_destroy_pool(ctx->pool);
-        ngx_mail_session_internal_server_error(s);
+    }
+}
+
+
+static ngx_pool_t *
+ngx_mail_auth_http_pool(ngx_mail_auth_http_ctx_t *ctx)
+{
+    __unsafe {
+        return ctx->pool;
+    }
+}
+
+
+static ngx_buf_t *
+ngx_mail_auth_http_request(ngx_mail_auth_http_ctx_t *ctx)
+{
+    __unsafe {
+        return ctx->request;
+    }
+}
+
+
+static ngx_buf_t *_Nullable
+ngx_mail_auth_http_response(ngx_mail_auth_http_ctx_t *ctx)
+{
+    __unsafe {
+        return ctx->response;
+    }
+}
+
+
+/* the parsers run only after the read handler made the response */
+static ngx_buf_t *
+ngx_mail_auth_http_response_of(ngx_mail_auth_http_ctx_t *ctx)
+{
+    ngx_buf_t  *_Nullable b;
+
+    b = ngx_mail_auth_http_response(ctx);
+
+    if (b == NULL) {
+        ngx_abort();
+    }
+
+    return b;
+}
+
+
+/*
+ * The peer's address, name and log are the configuration's and the client
+ * connection's, which outlive the request
+ */
+__unsafe static void
+ngx_mail_auth_http_peer_init(ngx_peer_connection_t *peer,
+    const ngx_mail_auth_http_conf_t *ahcf, ngx_log_t *log)
+{
+    peer->sockaddr = ahcf->peer->sockaddr;
+    peer->socklen = ahcf->peer->socklen;
+    peer->name = &ahcf->peer->name;
+    peer->get = ngx_event_get_peer;
+    peer->log = log;
+    peer->log_error = NGX_ERROR_ERR;
+}
+
+
+/* the auth_http server's connection, open from ngx_event_connect_peer until
+   one of the paths below closes it */
+static ngx_connection_t *
+ngx_mail_auth_http_peer(ngx_mail_auth_http_ctx_t *ctx)
+{
+    if (ctx->peer.connection == NULL) {
+        ngx_abort();
+    }
+
+    return ctx->peer.connection;
+}
+
+
+/* the client's read handler is the protocol's: a function pointer of the
+   protocol's static struct */
+__unsafe static void
+ngx_mail_auth_http_set_auth_state(ngx_event_t *rev, ngx_mail_protocol_t *p)
+{
+    rev->handler = p->auth_state;
+}
+
+
+/* a new upstream address in the client's pool; the pool-block rule refuses
+   ngx_addr_t's sockaddr pointer, which ngx_parse_addr sets to a block of it */
+__unsafe static ngx_addr_t *_Nullable
+ngx_mail_auth_http_addr_alloc(ngx_connection_t *c)
+{
+    return ngx_pcalloc(c->pool, sizeof(ngx_addr_t));
+}
+
+
+/* closes the auth_http connection, ends the request, and answers the client
+   with the protocol's internal error (the paths that failed mid-request) */
+static void
+ngx_mail_auth_http_abort(ngx_connection_t *c)
+{
+    ngx_mail_auth_http_ctx_t  *ctx;
+
+    ctx = ngx_mail_auth_http_ctx(ngx_mail_session(c));
+
+    ngx_close_connection(ngx_mail_auth_http_peer(ctx));
+    ngx_mail_auth_http_free(ngx_mail_session(c));
+    ngx_mail_internal_server_error(c);
+}
+
+
+/* ends the request and answers the internal error; the peer is closed */
+static void
+ngx_mail_auth_http_error(ngx_connection_t *c)
+{
+    ngx_mail_auth_http_free(ngx_mail_session(c));
+    ngx_mail_internal_server_error(c);
+}
+
+
+void
+ngx_mail_auth_http_init(ngx_connection_t *c)
+{
+    ngx_int_t                   rc;
+    ngx_buf_t                  *request;
+    ngx_pool_t                 *_Owned _Nullable pool;
+    ngx_connection_t           *peer;
+    ngx_mail_session_t         *s;
+    ngx_mail_auth_http_ctx_t   *_Owned _Nullable new;
+    ngx_mail_auth_http_ctx_t   *ctx;
+    ngx_mail_auth_http_conf_t  *ahcf;
+
+    ngx_safe_log_set_action(c->log, "in http auth state");
+
+    pool = ngx_create_pool(2048, c->log);
+    if (pool == NULL) {
+        ngx_mail_internal_server_error(c);
         return;
     }
 
-    ngx_mail_set_ctx(s, ctx, ngx_mail_auth_http_module);
+    new = ngx_mail_auth_http_ctx_create(pool);
+    if (new == NULL) {
+        ngx_mail_internal_server_error(c);
+        return;
+    }
 
-    ctx->peer.sockaddr = ahcf->peer->sockaddr;
-    ctx->peer.socklen = ahcf->peer->socklen;
-    ctx->peer.name = &ahcf->peer->name;
-    ctx->peer.get = ngx_event_get_peer;
-    ctx->peer.log = s->connection->log;
-    ctx->peer.log_error = NGX_ERROR_ERR;
+    request = ngx_mail_auth_http_create_request(ngx_mail_auth_http_pool(new),
+                                                c);
+    if (request == NULL) {
+        ngx_mail_auth_http_ctx_destroy(new);
+        ngx_mail_internal_server_error(c);
+        return;
+    }
+
+    new->request = request;
+
+    s = ngx_mail_session(c);
+
+    ngx_mail_auth_http_set_ctx(s, new);
+
+    ahcf = ngx_mail_auth_http_conf(s);
+    ctx = ngx_mail_auth_http_ctx(s);
+
+    ngx_mail_auth_http_peer_init(&ctx->peer, ahcf, c->log);
 
     rc = ngx_event_connect_peer(&ctx->peer);
 
-    if (rc == NGX_ERROR || rc == NGX_BUSY || rc == NGX_DECLINED) {
+    /* NGX_OK and NGX_AGAIN always come with a connection */
+    if (rc == NGX_ERROR || rc == NGX_BUSY || rc == NGX_DECLINED
+        || ctx->peer.connection == NULL)
+    {
         if (ctx->peer.connection) {
             ngx_close_connection(ctx->peer.connection);
         }
 
-        ngx_destroy_pool(ctx->pool);
-        ngx_mail_session_internal_server_error(s);
+        ngx_mail_auth_http_error(c);
         return;
     }
 
-    ctx->peer.connection->data = s;
-    ctx->peer.connection->pool = s->connection->pool;
+    peer = ctx->peer.connection;
 
-    s->connection->read->handler = ngx_mail_auth_http_block_read;
-    ctx->peer.connection->read->handler = ngx_mail_auth_http_read_handler;
-    ctx->peer.connection->write->handler = ngx_mail_auth_http_write_handler;
+    ngx_mail_peer_attach(peer, c);
+
+    ngx_mail_set_event_handler(c->read, ngx_mail_auth_http_block_read);
+    ngx_mail_set_event_handler(peer->read, ngx_mail_auth_http_read_handler);
+    ngx_mail_set_event_handler(peer->write, ngx_mail_auth_http_write_handler);
 
     ctx->handler = ngx_mail_auth_http_ignore_status_line;
 
-    ngx_add_timer(ctx->peer.connection->read, ahcf->timeout);
-    ngx_add_timer(ctx->peer.connection->write, ahcf->timeout);
+    ngx_safe_add_timer(peer->read, ahcf->timeout);
+    ngx_safe_add_timer(peer->write, ahcf->timeout);
 
     if (rc == NGX_OK) {
-        ngx_mail_auth_http_write_handler(ctx->peer.connection->write);
+        ngx_mail_auth_http_write_handler(peer->write);
         return;
     }
 }
@@ -236,53 +477,52 @@ static void
 ngx_mail_auth_http_write_handler(ngx_event_t *wev)
 {
     ssize_t                     n, size;
-    ngx_connection_t           *c;
+    ngx_buf_t                  *b;
+    ngx_connection_t           *c, *peer;
     ngx_mail_session_t         *s;
     ngx_mail_auth_http_ctx_t   *ctx;
     ngx_mail_auth_http_conf_t  *ahcf;
 
-    c = wev->data;
-    s = c->data;
+    peer = ngx_safe_event_connection(wev);
+    c = ngx_mail_peer_client(peer);
+    s = ngx_mail_session(c);
 
-    ctx = ngx_mail_get_module_ctx(s, ngx_mail_auth_http_module);
+    ctx = ngx_mail_auth_http_ctx(s);
 
-    ngx_log_debug0(NGX_LOG_DEBUG_MAIL, wev->log, 0,
-                   "mail auth http write handler");
+    NGX_SAFE_LOG_DEBUG(NGX_LOG_DEBUG_MAIL, peer->log, 0,
+                       "mail auth http write handler");
 
     if (wev->timedout) {
-        ngx_log_error(NGX_LOG_ERR, wev->log, NGX_ETIMEDOUT,
-                      "auth http server %V timed out", ctx->peer.name);
-        ngx_close_connection(c);
-        ngx_destroy_pool(ctx->pool);
-        ngx_mail_session_internal_server_error(s);
+        NGX_SAFE_LOG(NGX_LOG_ERR, peer->log, NGX_ETIMEDOUT,
+                     "auth http server %V timed out",
+                     NGX_SAFE_STR(ctx->peer.name));
+        ngx_mail_auth_http_abort(c);
         return;
     }
 
-    size = ctx->request->last - ctx->request->pos;
+    b = ngx_mail_auth_http_request(ctx);
 
-    n = ngx_send(c, ctx->request->pos, size);
+    size = b->last - b->pos;
+
+    n = ngx_safe_connection_send(peer, b->pos, size);
 
     if (n == NGX_ERROR) {
-        ngx_close_connection(c);
-        ngx_destroy_pool(ctx->pool);
-        ngx_mail_session_internal_server_error(s);
+        ngx_mail_auth_http_abort(c);
         return;
     }
 
     if (n > 0) {
-        ctx->request->pos += n;
+        ngx_safe_buf_set_data(b, b->pos - b->start + n, b->last - b->start);
 
         if (n == size) {
-            wev->handler = ngx_mail_auth_http_dummy_handler;
+            ngx_mail_set_event_handler(wev, ngx_mail_auth_http_dummy_handler);
 
             if (wev->timer_set) {
-                ngx_del_timer(wev);
+                ngx_safe_del_timer(wev);
             }
 
             if (ngx_handle_write_event(wev, 0) != NGX_OK) {
-                ngx_close_connection(c);
-                ngx_destroy_pool(ctx->pool);
-                ngx_mail_session_internal_server_error(s);
+                ngx_mail_auth_http_abort(c);
             }
 
             return;
@@ -290,9 +530,21 @@ ngx_mail_auth_http_write_handler(ngx_event_t *wev)
     }
 
     if (!wev->timer_set) {
-        ahcf = ngx_mail_get_module_srv_conf(s, ngx_mail_auth_http_module);
-        ngx_add_timer(wev, ahcf->timeout);
+        ahcf = ngx_mail_auth_http_conf(s);
+        ngx_safe_add_timer(wev, ahcf->timeout);
     }
+}
+
+
+/*
+ * Where a read of the response goes: nginx reads at pos, with room
+ * end - last. Every parser leaves pos at last when it wants more, so this is
+ * last; the pointer is made from start so it is bounded by end.
+ */
+static u_char *__bidi_indexable
+ngx_mail_auth_http_read_at(ngx_buf_t *b)
+{
+    return b->start + (b->pos - b->start);
 }
 
 
@@ -300,45 +552,48 @@ static void
 ngx_mail_auth_http_read_handler(ngx_event_t *rev)
 {
     ssize_t                     n, size;
-    ngx_connection_t          *c;
-    ngx_mail_session_t        *s;
-    ngx_mail_auth_http_ctx_t  *ctx;
+    ngx_buf_t                  *_Nullable b;
+    ngx_connection_t           *c, *peer;
+    ngx_mail_session_t         *s;
+    ngx_mail_auth_http_ctx_t   *ctx;
 
-    c = rev->data;
-    s = c->data;
+    peer = ngx_safe_event_connection(rev);
+    c = ngx_mail_peer_client(peer);
+    s = ngx_mail_session(c);
 
-    ngx_log_debug0(NGX_LOG_DEBUG_MAIL, rev->log, 0,
-                   "mail auth http read handler");
+    NGX_SAFE_LOG_DEBUG(NGX_LOG_DEBUG_MAIL, peer->log, 0,
+                       "mail auth http read handler");
 
-    ctx = ngx_mail_get_module_ctx(s, ngx_mail_auth_http_module);
+    ctx = ngx_mail_auth_http_ctx(s);
 
     if (rev->timedout) {
-        ngx_log_error(NGX_LOG_ERR, rev->log, NGX_ETIMEDOUT,
-                      "auth http server %V timed out", ctx->peer.name);
-        ngx_close_connection(c);
-        ngx_destroy_pool(ctx->pool);
-        ngx_mail_session_internal_server_error(s);
+        NGX_SAFE_LOG(NGX_LOG_ERR, peer->log, NGX_ETIMEDOUT,
+                     "auth http server %V timed out",
+                     NGX_SAFE_STR(ctx->peer.name));
+        ngx_mail_auth_http_abort(c);
         return;
     }
 
-    if (ctx->response == NULL) {
-        ctx->response = ngx_create_temp_buf(ctx->pool, 1024);
-        if (ctx->response == NULL) {
-            ngx_close_connection(c);
-            ngx_destroy_pool(ctx->pool);
-            ngx_mail_session_internal_server_error(s);
+    b = ngx_mail_auth_http_response(ctx);
+
+    if (b == NULL) {
+        b = ngx_create_temp_buf(ngx_mail_auth_http_pool(ctx), 1024);
+        if (b == NULL) {
+            ngx_mail_auth_http_abort(c);
             return;
         }
+
+        ctx->response = b;
     }
 
-    size = ctx->response->end - ctx->response->last;
+    size = b->end - b->last;
 
-    n = ngx_recv(c, ctx->response->pos, size);
+    n = ngx_safe_connection_recv(peer, ngx_mail_auth_http_read_at(b), size);
 
     if (n > 0) {
-        ctx->response->last += n;
+        ngx_safe_buf_set_data(b, b->pos - b->start, b->last - b->start + n);
 
-        ctx->handler(s, ctx);
+        ctx->handler(c);
         return;
     }
 
@@ -346,17 +601,18 @@ ngx_mail_auth_http_read_handler(ngx_event_t *rev)
         return;
     }
 
-    ngx_close_connection(c);
-    ngx_destroy_pool(ctx->pool);
-    ngx_mail_session_internal_server_error(s);
+    ngx_mail_auth_http_abort(c);
 }
 
 
 static void
-ngx_mail_auth_http_ignore_status_line(ngx_mail_session_t *s,
-    ngx_mail_auth_http_ctx_t *ctx)
+ngx_mail_auth_http_ignore_status_line(ngx_connection_t *c)
 {
-    u_char  *p, ch;
+    u_char                     ch;
+    size_t                     i;
+    ngx_buf_t                 *b;
+    ngx_mail_session_t        *s;
+    ngx_mail_auth_http_ctx_t  *ctx;
     enum  {
         sw_start = 0,
         sw_H,
@@ -367,13 +623,18 @@ ngx_mail_auth_http_ignore_status_line(ngx_mail_session_t *s,
         sw_almost_done
     } state;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_MAIL, s->connection->log, 0,
-                   "mail auth http process status line");
+    s = ngx_mail_session(c);
+    ctx = ngx_mail_auth_http_ctx(s);
+    b = ngx_mail_auth_http_response_of(ctx);
+
+    NGX_SAFE_LOG_DEBUG(NGX_LOG_DEBUG_MAIL, c->log, 0,
+                       "mail auth http process status line");
 
     state = ctx->state;
 
-    for (p = ctx->response->pos; p < ctx->response->last; p++) {
-        ch = *p;
+    /* i is the offset of nginx's p from start */
+    for (i = b->pos - b->start; i < (size_t) (b->last - b->start); i++) {
+        ch = b->start[i];
 
         switch (state) {
 
@@ -431,96 +692,111 @@ ngx_mail_auth_http_ignore_status_line(ngx_mail_session_t *s,
                 goto done;
             }
 
-            ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
-                          "auth http server %V sent invalid response",
-                          ctx->peer.name);
-            ngx_close_connection(ctx->peer.connection);
-            ngx_destroy_pool(ctx->pool);
-            ngx_mail_session_internal_server_error(s);
+            NGX_SAFE_LOG(NGX_LOG_ERR, c->log, 0,
+                         "auth http server %V sent invalid response",
+                         NGX_SAFE_STR(ctx->peer.name));
+            ngx_mail_auth_http_abort(c);
             return;
         }
     }
 
-    ctx->response->pos = p;
+    ngx_safe_buf_set_data(b, i, b->last - b->start);
     ctx->state = state;
 
     return;
 
 next:
 
-    p = ctx->response->start - 1;
+    /* nginx set p to start - 1 and pos to p + 1: the response is read again
+       from its start as headers */
+    ngx_safe_buf_set_data(b, 0, b->last - b->start);
+    goto handle;
 
 done:
 
-    ctx->response->pos = p + 1;
+    ngx_safe_buf_set_data(b, i + 1, b->last - b->start);
+
+handle:
+
     ctx->state = 0;
     ctx->handler = ngx_mail_auth_http_process_headers;
-    ctx->handler(s, ctx);
+    ctx->handler(c);
 }
 
 
-static void
-ngx_mail_auth_http_process_headers(ngx_mail_session_t *s,
-    ngx_mail_auth_http_ctx_t *ctx)
+/* ngx_strncasecmp takes a u_char * for the literal, which it only reads */
+static ngx_int_t
+ngx_mail_auth_http_strncasecmp(u_char *__counted_by(n) name,
+    const char *__counted_by(n) lit, size_t n)
 {
-    u_char      *p;
-    time_t       timer;
-    size_t       len, size;
-    ngx_int_t    rc, port, n;
-    ngx_addr_t  *peer;
+    __unsafe {
+        return ngx_strncasecmp(name, (u_char *) lit, n);
+    }
+}
 
-    ngx_log_debug0(NGX_LOG_DEBUG_MAIL, s->connection->log, 0,
-                   "mail auth http process headers");
+
+/* name has len bytes; the header is lit (sizeof - 1 bytes), any case */
+#define ngx_mail_auth_http_is(name, len, lit)                                 \
+    ((len) == sizeof(lit) - 1                                                 \
+     && ngx_mail_auth_http_strncasecmp(name, lit, sizeof(lit) - 1) == 0)
+
+
+static void
+ngx_mail_auth_http_process_headers(ngx_connection_t *c)
+{
+    u_char                    *p, *start, *name, *value;
+    time_t                     timer;
+    size_t                     len, size;
+    ngx_int_t                  rc, port, n;
+    ngx_buf_t                 *b;
+    ngx_addr_t                *peer;
+    ngx_mail_session_t        *s;
+    ngx_mail_auth_http_ctx_t  *ctx;
+
+    s = ngx_mail_session(c);
+    ctx = ngx_mail_auth_http_ctx(s);
+
+    NGX_SAFE_LOG_DEBUG(NGX_LOG_DEBUG_MAIL, c->log, 0,
+                       "mail auth http process headers");
 
     for ( ;; ) {
-        rc = ngx_mail_auth_http_parse_header_line(s, ctx);
+        rc = ngx_mail_auth_http_parse_header_line(ctx);
 
         if (rc == NGX_OK) {
 
-#if (NGX_DEBUG)
-            {
-            ngx_str_t  key, value;
-
-            key.len = ctx->header_name_end - ctx->header_name_start;
-            key.data = ctx->header_name_start;
-            value.len = ctx->header_end - ctx->header_start;
-            value.data = ctx->header_start;
-
-            ngx_log_debug2(NGX_LOG_DEBUG_MAIL, s->connection->log, 0,
-                           "mail auth http header: \"%V: %V\"",
-                           &key, &value);
-            }
-#endif
+            b = ngx_mail_auth_http_response_of(ctx);
+            name = b->start + ctx->header_name_start;
+            value = b->start + ctx->header_start;
 
             len = ctx->header_name_end - ctx->header_name_start;
+            size = ctx->header_end - ctx->header_start;
 
-            if (len == sizeof("Auth-Status") - 1
-                && ngx_strncasecmp(ctx->header_name_start,
-                                   (u_char *) "Auth-Status",
-                                   sizeof("Auth-Status") - 1)
-                   == 0)
-            {
-                len = ctx->header_end - ctx->header_start;
+            NGX_SAFE_LOG_DEBUG(NGX_LOG_DEBUG_MAIL, c->log, 0,
+                               "mail auth http header: \"%*s: %*s\"",
+                               NGX_SAFE_BYTES(name, len),
+                               NGX_SAFE_BYTES(value, size));
+
+            if (ngx_mail_auth_http_is(name, len, "Auth-Status")) {
+                len = size;
 
                 if (len == 2
-                    && ctx->header_start[0] == 'O'
-                    && ctx->header_start[1] == 'K')
+                    && value[0] == 'O'
+                    && value[1] == 'K')
                 {
                     continue;
                 }
 
                 if (len == 4
-                    && ctx->header_start[0] == 'W'
-                    && ctx->header_start[1] == 'A'
-                    && ctx->header_start[2] == 'I'
-                    && ctx->header_start[3] == 'T')
+                    && value[0] == 'W'
+                    && value[1] == 'A'
+                    && value[2] == 'I'
+                    && value[3] == 'T')
                 {
                     s->auth_wait = 1;
                     continue;
                 }
 
-                ctx->errmsg.len = len;
-                ctx->errmsg.data = ctx->header_start;
+                ngx_safe_str_set(&ctx->errmsg, value, len);
 
                 switch (s->protocol) {
 
@@ -538,15 +814,13 @@ ngx_mail_auth_http_process_headers(ngx_mail_session_t *s,
                     continue;
                 }
 
-                p = ngx_pnalloc(s->connection->pool, size);
-                if (p == NULL) {
-                    ngx_close_connection(ctx->peer.connection);
-                    ngx_destroy_pool(ctx->pool);
-                    ngx_mail_session_internal_server_error(s);
+                start = ngx_pnalloc(c->pool, size);
+                if (start == NULL) {
+                    ngx_mail_auth_http_abort(c);
                     return;
                 }
 
-                ctx->err.data = p;
+                p = start;
 
                 switch (s->protocol) {
 
@@ -555,7 +829,7 @@ ngx_mail_auth_http_process_headers(ngx_mail_session_t *s,
                     break;
 
                 case NGX_MAIL_IMAP_PROTOCOL:
-                    p = ngx_cpymem(p, s->tag.data, s->tag.len);
+                    p = ngx_safe_cpymem(p, s->tag.data, s->tag.len);
                     *p++ = 'N'; *p++ = 'O'; *p++ = ' ';
                     break;
 
@@ -563,89 +837,58 @@ ngx_mail_auth_http_process_headers(ngx_mail_session_t *s,
                     break;
                 }
 
-                p = ngx_cpymem(p, ctx->header_start, len);
+                p = ngx_safe_cpymem(p, value, len);
                 *p++ = CR; *p++ = LF;
 
-                ctx->err.len = p - ctx->err.data;
+                ngx_safe_str_set(&ctx->err, start, p - start);
 
                 continue;
             }
 
-            if (len == sizeof("Auth-Server") - 1
-                && ngx_strncasecmp(ctx->header_name_start,
-                                   (u_char *) "Auth-Server",
-                                   sizeof("Auth-Server") - 1)
-                    == 0)
-            {
-                ctx->addr.len = ctx->header_end - ctx->header_start;
-                ctx->addr.data = ctx->header_start;
+            if (ngx_mail_auth_http_is(name, len, "Auth-Server")) {
+                ngx_safe_str_set(&ctx->addr, value, size);
 
                 continue;
             }
 
-            if (len == sizeof("Auth-Port") - 1
-                && ngx_strncasecmp(ctx->header_name_start,
-                                   (u_char *) "Auth-Port",
-                                   sizeof("Auth-Port") - 1)
-                   == 0)
-            {
-                ctx->port.len = ctx->header_end - ctx->header_start;
-                ctx->port.data = ctx->header_start;
+            if (ngx_mail_auth_http_is(name, len, "Auth-Port")) {
+                ngx_safe_str_set(&ctx->port, value, size);
 
                 continue;
             }
 
-            if (len == sizeof("Auth-User") - 1
-                && ngx_strncasecmp(ctx->header_name_start,
-                                   (u_char *) "Auth-User",
-                                   sizeof("Auth-User") - 1)
-                   == 0)
-            {
-                s->login.len = ctx->header_end - ctx->header_start;
-
-                s->login.data = ngx_pnalloc(s->connection->pool, s->login.len);
-                if (s->login.data == NULL) {
-                    ngx_close_connection(ctx->peer.connection);
-                    ngx_destroy_pool(ctx->pool);
-                    ngx_mail_session_internal_server_error(s);
+            /*
+             * nginx set s->login.len before the allocation, so a failed one
+             * left a login of len bytes at null; the login is set whole here
+             */
+            if (ngx_mail_auth_http_is(name, len, "Auth-User")) {
+                p = ngx_pnalloc(c->pool, size);
+                if (p == NULL) {
+                    ngx_mail_auth_http_abort(c);
                     return;
                 }
 
-                ngx_memcpy(s->login.data, ctx->header_start, s->login.len);
+                ngx_memcpy(p, value, size);
+                ngx_safe_str_set(&s->login, p, size);
 
                 continue;
             }
 
-            if (len == sizeof("Auth-Pass") - 1
-                && ngx_strncasecmp(ctx->header_name_start,
-                                   (u_char *) "Auth-Pass",
-                                   sizeof("Auth-Pass") - 1)
-                   == 0)
-            {
-                s->passwd.len = ctx->header_end - ctx->header_start;
-
-                s->passwd.data = ngx_pnalloc(s->connection->pool,
-                                             s->passwd.len);
-                if (s->passwd.data == NULL) {
-                    ngx_close_connection(ctx->peer.connection);
-                    ngx_destroy_pool(ctx->pool);
-                    ngx_mail_session_internal_server_error(s);
+            if (ngx_mail_auth_http_is(name, len, "Auth-Pass")) {
+                p = ngx_pnalloc(c->pool, size);
+                if (p == NULL) {
+                    ngx_mail_auth_http_abort(c);
                     return;
                 }
 
-                ngx_memcpy(s->passwd.data, ctx->header_start, s->passwd.len);
+                ngx_memcpy(p, value, size);
+                ngx_safe_str_set(&s->passwd, p, size);
 
                 continue;
             }
 
-            if (len == sizeof("Auth-Wait") - 1
-                && ngx_strncasecmp(ctx->header_name_start,
-                                   (u_char *) "Auth-Wait",
-                                   sizeof("Auth-Wait") - 1)
-                   == 0)
-            {
-                n = ngx_atoi(ctx->header_start,
-                             ctx->header_end - ctx->header_start);
+            if (ngx_mail_auth_http_is(name, len, "Auth-Wait")) {
+                n = ngx_atoi(value, size);
 
                 if (n != NGX_ERROR) {
                     ctx->sleep = n;
@@ -654,25 +897,15 @@ ngx_mail_auth_http_process_headers(ngx_mail_session_t *s,
                 continue;
             }
 
-            if (len == sizeof("Auth-Error-Code") - 1
-                && ngx_strncasecmp(ctx->header_name_start,
-                                   (u_char *) "Auth-Error-Code",
-                                   sizeof("Auth-Error-Code") - 1)
-                   == 0)
-            {
-                ctx->errcode.len = ctx->header_end - ctx->header_start;
-
-                ctx->errcode.data = ngx_pnalloc(s->connection->pool,
-                                                ctx->errcode.len);
-                if (ctx->errcode.data == NULL) {
-                    ngx_close_connection(ctx->peer.connection);
-                    ngx_destroy_pool(ctx->pool);
-                    ngx_mail_session_internal_server_error(s);
+            if (ngx_mail_auth_http_is(name, len, "Auth-Error-Code")) {
+                p = ngx_pnalloc(c->pool, size);
+                if (p == NULL) {
+                    ngx_mail_auth_http_abort(c);
                     return;
                 }
 
-                ngx_memcpy(ctx->errcode.data, ctx->header_start,
-                           ctx->errcode.len);
+                ngx_memcpy(p, value, size);
+                ngx_safe_str_set(&ctx->errcode, p, size);
 
                 continue;
             }
@@ -683,15 +916,19 @@ ngx_mail_auth_http_process_headers(ngx_mail_session_t *s,
         }
 
         if (rc == NGX_DONE) {
-            ngx_log_debug0(NGX_LOG_DEBUG_MAIL, s->connection->log, 0,
-                           "mail auth http header done");
+            NGX_SAFE_LOG_DEBUG(NGX_LOG_DEBUG_MAIL, c->log, 0,
+                               "mail auth http header done");
 
-            ngx_close_connection(ctx->peer.connection);
+            ngx_close_connection(ngx_mail_auth_http_peer(ctx));
+
+            s = ngx_mail_session(c);
+            ctx = ngx_mail_auth_http_ctx(s);
 
             if (ctx->err.len) {
 
-                ngx_log_error(NGX_LOG_INFO, s->connection->log, 0,
-                              "client login failed: \"%V\"", &ctx->errmsg);
+                NGX_SAFE_LOG(NGX_LOG_INFO, c->log, 0,
+                             "client login failed: \"%V\"",
+                             NGX_SAFE_STR(&ctx->errmsg));
 
                 if (s->protocol == NGX_MAIL_SMTP_PROTOCOL) {
 
@@ -699,38 +936,39 @@ ngx_mail_auth_http_process_headers(ngx_mail_session_t *s,
                         ctx->errcode = ngx_mail_smtp_errcode;
                     }
 
-                    ctx->err.len = ctx->errcode.len + ctx->errmsg.len
-                                   + sizeof(" " CRLF) - 1;
+                    size = ctx->errcode.len + ctx->errmsg.len
+                           + sizeof(" " CRLF) - 1;
 
-                    p = ngx_pnalloc(s->connection->pool, ctx->err.len);
-                    if (p == NULL) {
-                        ngx_destroy_pool(ctx->pool);
-                        ngx_mail_session_internal_server_error(s);
+                    start = ngx_pnalloc(c->pool, size);
+                    if (start == NULL) {
+                        ngx_mail_auth_http_error(c);
                         return;
                     }
 
-                    ctx->err.data = p;
-
-                    p = ngx_cpymem(p, ctx->errcode.data, ctx->errcode.len);
+                    p = ngx_safe_cpymem(start, ctx->errcode.data,
+                                        ctx->errcode.len);
                     *p++ = ' ';
-                    p = ngx_cpymem(p, ctx->errmsg.data, ctx->errmsg.len);
+                    p = ngx_safe_cpymem(p, ctx->errmsg.data, ctx->errmsg.len);
                     *p++ = CR; *p = LF;
+
+                    ngx_safe_str_set(&ctx->err, start, size);
                 }
 
                 s->out = ctx->err;
                 timer = ctx->sleep;
 
-                ngx_destroy_pool(ctx->pool);
+                ngx_mail_auth_http_free(s);
 
                 if (timer == 0) {
                     s->quit = 1;
-                    ngx_mail_send(s->connection->write);
+                    ngx_mail_send_conn(c);
                     return;
                 }
 
-                ngx_add_timer(s->connection->read, (ngx_msec_t) (timer * 1000));
+                ngx_safe_add_timer(c->read, (ngx_msec_t) (timer * 1000));
 
-                s->connection->read->handler = ngx_mail_auth_sleep_handler;
+                ngx_mail_set_event_handler(c->read,
+                                           ngx_mail_auth_sleep_handler);
 
                 return;
             }
@@ -738,75 +976,75 @@ ngx_mail_auth_http_process_headers(ngx_mail_session_t *s,
             if (s->auth_wait) {
                 timer = ctx->sleep;
 
-                ngx_destroy_pool(ctx->pool);
+                ngx_mail_auth_http_free(s);
 
                 if (timer == 0) {
-                    ngx_mail_auth_http_init(s);
+                    ngx_mail_auth_http_init(c);
                     return;
                 }
 
-                ngx_add_timer(s->connection->read, (ngx_msec_t) (timer * 1000));
+                ngx_safe_add_timer(c->read, (ngx_msec_t) (timer * 1000));
 
-                s->connection->read->handler = ngx_mail_auth_sleep_handler;
+                ngx_mail_set_event_handler(c->read,
+                                           ngx_mail_auth_sleep_handler);
 
                 return;
             }
 
             if (ctx->addr.len == 0 || ctx->port.len == 0) {
-                ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
-                              "auth http server %V did not send server or port",
-                              ctx->peer.name);
-                ngx_destroy_pool(ctx->pool);
-                ngx_mail_session_internal_server_error(s);
+                NGX_SAFE_LOG(NGX_LOG_ERR, c->log, 0,
+                             "auth http server %V did not send server or port",
+                             NGX_SAFE_STR(ctx->peer.name));
+                ngx_mail_auth_http_error(c);
                 return;
             }
 
             if (s->passwd.data == NULL
                 && s->protocol != NGX_MAIL_SMTP_PROTOCOL)
             {
-                ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
-                              "auth http server %V did not send password",
-                              ctx->peer.name);
-                ngx_destroy_pool(ctx->pool);
-                ngx_mail_session_internal_server_error(s);
+                NGX_SAFE_LOG(NGX_LOG_ERR, c->log, 0,
+                             "auth http server %V did not send password",
+                             NGX_SAFE_STR(ctx->peer.name));
+                ngx_mail_auth_http_error(c);
                 return;
             }
 
-            peer = ngx_pcalloc(s->connection->pool, sizeof(ngx_addr_t));
+            peer = ngx_mail_auth_http_addr_alloc(c);
             if (peer == NULL) {
-                ngx_destroy_pool(ctx->pool);
-                ngx_mail_session_internal_server_error(s);
+                ngx_mail_auth_http_error(c);
                 return;
             }
 
-            rc = ngx_parse_addr(s->connection->pool, peer,
-                                ctx->addr.data, ctx->addr.len);
+            s = ngx_mail_session(c);
+            ctx = ngx_mail_auth_http_ctx(s);
+
+            rc = ngx_parse_addr(c->pool, peer, ctx->addr.data, ctx->addr.len);
 
             switch (rc) {
             case NGX_OK:
                 break;
 
             case NGX_DECLINED:
-                ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
-                              "auth http server %V sent invalid server "
-                              "address:\"%V\"",
-                              ctx->peer.name, &ctx->addr);
+                NGX_SAFE_LOG(NGX_LOG_ERR, c->log, 0,
+                             "auth http server %V sent invalid server "
+                             "address:\"%V\"",
+                             NGX_SAFE_STR(ctx->peer.name),
+                             NGX_SAFE_STR(&ctx->addr));
                 /* fall through */
 
             default:
-                ngx_destroy_pool(ctx->pool);
-                ngx_mail_session_internal_server_error(s);
+                ngx_mail_auth_http_error(c);
                 return;
             }
 
             port = ngx_atoi(ctx->port.data, ctx->port.len);
             if (port == NGX_ERROR || port < 1 || port > 65535) {
-                ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
-                              "auth http server %V sent invalid server "
-                              "port:\"%V\"",
-                              ctx->peer.name, &ctx->port);
-                ngx_destroy_pool(ctx->pool);
-                ngx_mail_session_internal_server_error(s);
+                NGX_SAFE_LOG(NGX_LOG_ERR, c->log, 0,
+                             "auth http server %V sent invalid server "
+                             "port:\"%V\"",
+                             NGX_SAFE_STR(ctx->peer.name),
+                             NGX_SAFE_STR(&ctx->port));
+                ngx_mail_auth_http_error(c);
                 return;
             }
 
@@ -814,25 +1052,20 @@ ngx_mail_auth_http_process_headers(ngx_mail_session_t *s,
 
             len = ctx->addr.len + 1 + ctx->port.len;
 
-            peer->name.len = len;
-
-            peer->name.data = ngx_pnalloc(s->connection->pool, len);
-            if (peer->name.data == NULL) {
-                ngx_destroy_pool(ctx->pool);
-                ngx_mail_session_internal_server_error(s);
+            start = ngx_pnalloc(c->pool, len);
+            if (start == NULL) {
+                ngx_mail_auth_http_error(c);
                 return;
             }
 
-            len = ctx->addr.len;
+            p = ngx_safe_cpymem(start, ctx->addr.data, ctx->addr.len);
+            *p++ = ':';
+            ngx_memcpy(p, ctx->port.data, ctx->port.len);
 
-            ngx_memcpy(peer->name.data, ctx->addr.data, len);
+            ngx_safe_str_set(&peer->name, start, len);
 
-            peer->name.data[len++] = ':';
-
-            ngx_memcpy(peer->name.data + len, ctx->port.data, ctx->port.len);
-
-            ngx_destroy_pool(ctx->pool);
-            ngx_mail_proxy_init(s, peer);
+            ngx_mail_auth_http_free(s);
+            ngx_mail_proxy_init(c, peer);
 
             return;
         }
@@ -843,12 +1076,10 @@ ngx_mail_auth_http_process_headers(ngx_mail_session_t *s,
 
         /* rc == NGX_ERROR */
 
-        ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
-                      "auth http server %V sent invalid header in response",
-                      ctx->peer.name);
-        ngx_close_connection(ctx->peer.connection);
-        ngx_destroy_pool(ctx->pool);
-        ngx_mail_session_internal_server_error(s);
+        NGX_SAFE_LOG(NGX_LOG_ERR, c->log, 0,
+                     "auth http server %V sent invalid header in response",
+                     NGX_SAFE_STR(ctx->peer.name));
+        ngx_mail_auth_http_abort(c);
 
         return;
     }
@@ -862,10 +1093,12 @@ ngx_mail_auth_sleep_handler(ngx_event_t *rev)
     ngx_mail_session_t        *s;
     ngx_mail_core_srv_conf_t  *cscf;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_MAIL, rev->log, 0, "mail auth sleep handler");
+    c = ngx_safe_event_connection(rev);
 
-    c = rev->data;
-    s = c->data;
+    NGX_SAFE_LOG_DEBUG(NGX_LOG_DEBUG_MAIL, c->log, 0,
+                       "mail auth sleep handler");
+
+    s = ngx_mail_session(c);
 
     if (rev->timedout) {
 
@@ -873,29 +1106,31 @@ ngx_mail_auth_sleep_handler(ngx_event_t *rev)
 
         if (s->auth_wait) {
             s->auth_wait = 0;
-            ngx_mail_auth_http_init(s);
+            ngx_mail_auth_http_init(c);
             return;
         }
 
-        cscf = ngx_mail_get_module_srv_conf(s, ngx_mail_core_module);
+        cscf = ngx_mail_core_srv_conf(s);
 
-        rev->handler = cscf->protocol->auth_state;
+        ngx_mail_auth_http_set_auth_state(rev, cscf->protocol);
 
         s->mail_state = 0;
         s->auth_method = NGX_MAIL_AUTH_PLAIN;
 
-        c->log->action = "in auth state";
+        ngx_safe_log_set_action(c->log, "in auth state");
 
-        ngx_mail_send(c->write);
+        ngx_mail_send_conn(c);
 
         if (c->destroyed) {
             return;
         }
 
-        ngx_add_timer(rev, cscf->timeout);
+        cscf = ngx_mail_core_srv_conf(ngx_mail_session(c));
+
+        ngx_safe_add_timer(rev, cscf->timeout);
 
         if (rev->ready) {
-            rev->handler(rev);
+            ngx_safe_event_call(rev);
             return;
         }
 
@@ -915,10 +1150,11 @@ ngx_mail_auth_sleep_handler(ngx_event_t *rev)
 
 
 static ngx_int_t
-ngx_mail_auth_http_parse_header_line(ngx_mail_session_t *s,
-    ngx_mail_auth_http_ctx_t *ctx)
+ngx_mail_auth_http_parse_header_line(ngx_mail_auth_http_ctx_t *ctx)
 {
-    u_char      c, ch, *p;
+    u_char      c, ch;
+    size_t      i, last;
+    ngx_buf_t  *b;
     enum {
         sw_start = 0,
         sw_name,
@@ -929,10 +1165,15 @@ ngx_mail_auth_http_parse_header_line(ngx_mail_session_t *s,
         sw_header_almost_done
     } state;
 
+    b = ngx_mail_auth_http_response_of(ctx);
+
     state = ctx->state;
 
-    for (p = ctx->response->pos; p < ctx->response->last; p++) {
-        ch = *p;
+    /* offsets from b->start: i is nginx's p, last is b->last */
+    last = b->last - b->start;
+
+    for (i = b->pos - b->start; i < last; i++) {
+        ch = b->start[i];
 
         switch (state) {
 
@@ -941,15 +1182,15 @@ ngx_mail_auth_http_parse_header_line(ngx_mail_session_t *s,
 
             switch (ch) {
             case CR:
-                ctx->header_end = p;
+                ctx->header_end = i;
                 state = sw_header_almost_done;
                 break;
             case LF:
-                ctx->header_end = p;
+                ctx->header_end = i;
                 goto header_done;
             default:
                 state = sw_name;
-                ctx->header_name_start = p;
+                ctx->header_name_start = i;
 
                 c = (u_char) (ch | 0x20);
                 if (c >= 'a' && c <= 'z') {
@@ -972,7 +1213,7 @@ ngx_mail_auth_http_parse_header_line(ngx_mail_session_t *s,
             }
 
             if (ch == ':') {
-                ctx->header_name_end = p;
+                ctx->header_name_end = i;
                 state = sw_space_before_value;
                 break;
             }
@@ -986,17 +1227,17 @@ ngx_mail_auth_http_parse_header_line(ngx_mail_session_t *s,
             }
 
             if (ch == CR) {
-                ctx->header_name_end = p;
-                ctx->header_start = p;
-                ctx->header_end = p;
+                ctx->header_name_end = i;
+                ctx->header_start = i;
+                ctx->header_end = i;
                 state = sw_almost_done;
                 break;
             }
 
             if (ch == LF) {
-                ctx->header_name_end = p;
-                ctx->header_start = p;
-                ctx->header_end = p;
+                ctx->header_name_end = i;
+                ctx->header_start = i;
+                ctx->header_end = i;
                 goto done;
             }
 
@@ -1008,16 +1249,16 @@ ngx_mail_auth_http_parse_header_line(ngx_mail_session_t *s,
             case ' ':
                 break;
             case CR:
-                ctx->header_start = p;
-                ctx->header_end = p;
+                ctx->header_start = i;
+                ctx->header_end = i;
                 state = sw_almost_done;
                 break;
             case LF:
-                ctx->header_start = p;
-                ctx->header_end = p;
+                ctx->header_start = i;
+                ctx->header_end = i;
                 goto done;
             default:
-                ctx->header_start = p;
+                ctx->header_start = i;
                 state = sw_value;
                 break;
             }
@@ -1027,15 +1268,15 @@ ngx_mail_auth_http_parse_header_line(ngx_mail_session_t *s,
         case sw_value:
             switch (ch) {
             case ' ':
-                ctx->header_end = p;
+                ctx->header_end = i;
                 state = sw_space_after_value;
                 break;
             case CR:
-                ctx->header_end = p;
+                ctx->header_end = i;
                 state = sw_almost_done;
                 break;
             case LF:
-                ctx->header_end = p;
+                ctx->header_end = i;
                 goto done;
             }
             break;
@@ -1076,21 +1317,21 @@ ngx_mail_auth_http_parse_header_line(ngx_mail_session_t *s,
         }
     }
 
-    ctx->response->pos = p;
+    ngx_safe_buf_set_data(b, i, last);
     ctx->state = state;
 
     return NGX_AGAIN;
 
 done:
 
-    ctx->response->pos = p + 1;
+    ngx_safe_buf_set_data(b, i + 1, last);
     ctx->state = sw_start;
 
     return NGX_OK;
 
 header_done:
 
-    ctx->response->pos = p + 1;
+    ngx_safe_buf_set_data(b, i + 1, last);
     ctx->state = sw_start;
 
     return NGX_DONE;
@@ -1101,21 +1342,29 @@ static void
 ngx_mail_auth_http_block_read(ngx_event_t *rev)
 {
     ngx_connection_t          *c;
-    ngx_mail_session_t        *s;
-    ngx_mail_auth_http_ctx_t  *ctx;
+    ngx_mail_auth_http_ctx_t  *_Nullable ctx;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_MAIL, rev->log, 0,
-                   "mail auth http block read");
+    NGX_SAFE_LOG_DEBUG(NGX_LOG_DEBUG_MAIL,
+                       ngx_safe_event_connection(rev)->log, 0,
+                       "mail auth http block read");
 
     if (ngx_handle_read_event(rev, 0) != NGX_OK) {
-        c = rev->data;
-        s = c->data;
+        c = ngx_safe_event_connection(rev);
 
-        ctx = ngx_mail_get_module_ctx(s, ngx_mail_auth_http_module);
+        ctx = ngx_mail_auth_http_get_ctx(ngx_mail_session(c));
 
-        ngx_close_connection(ctx->peer.connection);
-        ngx_destroy_pool(ctx->pool);
-        ngx_mail_session_internal_server_error(s);
+        /*
+         * The client's read handler stays this one after the request ended
+         * with an answer still being sent (s->quit, or an error); nginx then
+         * closed ctx's freed peer and destroyed its freed pool. The request
+         * is over: close the client.
+         */
+        if (ctx == NULL) {
+            ngx_mail_close_connection(c);
+            return;
+        }
+
+        ngx_mail_auth_http_abort(c);
     }
 }
 
@@ -1123,25 +1372,31 @@ ngx_mail_auth_http_block_read(ngx_event_t *rev)
 static void
 ngx_mail_auth_http_dummy_handler(ngx_event_t *ev)
 {
-    ngx_log_debug0(NGX_LOG_DEBUG_MAIL, ev->log, 0,
-                   "mail auth http dummy handler");
+    NGX_SAFE_LOG_DEBUG(NGX_LOG_DEBUG_MAIL,
+                       ngx_safe_event_connection(ev)->log, 0,
+                       "mail auth http dummy handler");
 }
 
 
-static ngx_buf_t *
-ngx_mail_auth_http_create_request(ngx_mail_session_t *s, ngx_pool_t *pool,
-    ngx_mail_auth_http_conf_t *ahcf)
+static ngx_buf_t *_Nullable
+ngx_mail_auth_http_create_request(ngx_pool_t *pool, ngx_connection_t *c)
 {
-    size_t                     len;
+    u_char                    *p;
+    size_t                     len, n;
     ngx_buf_t                 *b;
-    ngx_str_t                  login, passwd;
-    ngx_connection_t          *c;
+    ngx_str_t                  login, passwd, method;
+    ngx_mail_session_t        *s;
+    ngx_proxy_protocol_t      *_Nullable pp;
 #if (NGX_MAIL_SSL)
     ngx_str_t                  protocol, cipher, verify, subject, issuer,
                                serial, fingerprint, raw_cert, cert;
     ngx_mail_ssl_conf_t       *sslcf;
 #endif
     ngx_mail_core_srv_conf_t  *cscf;
+    ngx_mail_auth_http_conf_t *ahcf;
+
+    s = ngx_mail_session(c);
+    ahcf = ngx_mail_auth_http_conf(s);
 
     if (ngx_mail_auth_http_escape(pool, &s->login, &login) != NGX_OK) {
         return NULL;
@@ -1150,8 +1405,6 @@ ngx_mail_auth_http_create_request(ngx_mail_session_t *s, ngx_pool_t *pool,
     if (ngx_mail_auth_http_escape(pool, &s->passwd, &passwd) != NGX_OK) {
         return NULL;
     }
-
-    c = s->connection;
 
 #if (NGX_MAIL_SSL)
 
@@ -1227,12 +1480,16 @@ ngx_mail_auth_http_create_request(ngx_mail_session_t *s, ngx_pool_t *pool,
 
 #endif
 
-    cscf = ngx_mail_get_module_srv_conf(s, ngx_mail_core_module);
+    cscf = ngx_mail_core_srv_conf(s);
+
+    method = ngx_mail_auth_http_method_name(s->auth_method);
+
+    pp = ngx_safe_connection_proxy_protocol(c);
 
     len = sizeof("GET ") - 1 + ahcf->uri.len + sizeof(" HTTP/1.0" CRLF) - 1
           + sizeof("Host: ") - 1 + ahcf->host_header.len + sizeof(CRLF) - 1
           + sizeof("Auth-Method: ") - 1
-                + ngx_mail_auth_http_method[s->auth_method].len
+                + method.len
                 + sizeof(CRLF) - 1
           + sizeof("Auth-User: ") - 1 + login.len + sizeof(CRLF) - 1
           + sizeof("Auth-Pass: ") - 1 + passwd.len + sizeof(CRLF) - 1
@@ -1241,19 +1498,19 @@ ngx_mail_auth_http_create_request(ngx_mail_session_t *s, ngx_pool_t *pool,
                 + sizeof(CRLF) - 1
           + sizeof("Auth-Login-Attempt: ") - 1 + NGX_INT_T_LEN
                 + sizeof(CRLF) - 1
-          + sizeof("Client-IP: ") - 1 + s->connection->addr_text.len
+          + sizeof("Client-IP: ") - 1 + c->addr_text.len
                 + sizeof(CRLF) - 1
           + sizeof("Client-Host: ") - 1 + s->host.len + sizeof(CRLF) - 1
           + ahcf->header.len
           + sizeof(CRLF) - 1;
 
-    if (c->proxy_protocol) {
+    if (pp) {
         len += sizeof("Proxy-Protocol-Addr: ") - 1
-                     + c->proxy_protocol->src_addr.len + sizeof(CRLF) - 1
+                     + pp->src_addr.len + sizeof(CRLF) - 1
                + sizeof("Proxy-Protocol-Port: ") - 1
                      + sizeof("65535") - 1 + sizeof(CRLF) - 1
                + sizeof("Proxy-Protocol-Server-Addr: ") - 1
-                     + c->proxy_protocol->dst_addr.len + sizeof(CRLF) - 1
+                     + pp->dst_addr.len + sizeof(CRLF) - 1
                + sizeof("Proxy-Protocol-Server-Port: ") - 1
                      + sizeof("65535") - 1 + sizeof(CRLF) - 1;
     }
@@ -1296,179 +1553,176 @@ ngx_mail_auth_http_create_request(ngx_mail_session_t *s, ngx_pool_t *pool,
         return NULL;
     }
 
-    b->last = ngx_cpymem(b->last, "GET ", sizeof("GET ") - 1);
-    b->last = ngx_copy(b->last, ahcf->uri.data, ahcf->uri.len);
-    b->last = ngx_cpymem(b->last, " HTTP/1.0" CRLF,
-                         sizeof(" HTTP/1.0" CRLF) - 1);
+    /* p is nginx's b->last, made from start so each write is bounded by end */
+    p = b->start;
 
-    b->last = ngx_cpymem(b->last, "Host: ", sizeof("Host: ") - 1);
-    b->last = ngx_copy(b->last, ahcf->host_header.data,
-                         ahcf->host_header.len);
-    *b->last++ = CR; *b->last++ = LF;
+    p = ngx_safe_cpymem(p, "GET ", sizeof("GET ") - 1);
+    p = ngx_safe_cpymem(p, ahcf->uri.data, ahcf->uri.len);
+    p = ngx_safe_cpymem(p, " HTTP/1.0" CRLF, sizeof(" HTTP/1.0" CRLF) - 1);
 
-    b->last = ngx_cpymem(b->last, "Auth-Method: ",
-                         sizeof("Auth-Method: ") - 1);
-    b->last = ngx_cpymem(b->last,
-                         ngx_mail_auth_http_method[s->auth_method].data,
-                         ngx_mail_auth_http_method[s->auth_method].len);
-    *b->last++ = CR; *b->last++ = LF;
+    p = ngx_safe_cpymem(p, "Host: ", sizeof("Host: ") - 1);
+    p = ngx_safe_cpymem(p, ahcf->host_header.data, ahcf->host_header.len);
+    *p++ = CR; *p++ = LF;
 
-    b->last = ngx_cpymem(b->last, "Auth-User: ", sizeof("Auth-User: ") - 1);
-    b->last = ngx_copy(b->last, login.data, login.len);
-    *b->last++ = CR; *b->last++ = LF;
+    p = ngx_safe_cpymem(p, "Auth-Method: ", sizeof("Auth-Method: ") - 1);
+    p = ngx_safe_cpymem(p, method.data, method.len);
+    *p++ = CR; *p++ = LF;
 
-    b->last = ngx_cpymem(b->last, "Auth-Pass: ", sizeof("Auth-Pass: ") - 1);
-    b->last = ngx_copy(b->last, passwd.data, passwd.len);
-    *b->last++ = CR; *b->last++ = LF;
+    p = ngx_safe_cpymem(p, "Auth-User: ", sizeof("Auth-User: ") - 1);
+    p = ngx_safe_cpymem(p, login.data, login.len);
+    *p++ = CR; *p++ = LF;
+
+    p = ngx_safe_cpymem(p, "Auth-Pass: ", sizeof("Auth-Pass: ") - 1);
+    p = ngx_safe_cpymem(p, passwd.data, passwd.len);
+    *p++ = CR; *p++ = LF;
 
     if ((s->auth_method == NGX_MAIL_AUTH_APOP
          || s->auth_method == NGX_MAIL_AUTH_CRAM_MD5)
         && s->salt.len)
     {
-        b->last = ngx_cpymem(b->last, "Auth-Salt: ", sizeof("Auth-Salt: ") - 1);
-        b->last = ngx_copy(b->last, s->salt.data, s->salt.len);
+        p = ngx_safe_cpymem(p, "Auth-Salt: ", sizeof("Auth-Salt: ") - 1);
+        p = ngx_safe_cpymem(p, s->salt.data, s->salt.len);
 
-        ngx_str_null(&s->passwd);
+        ngx_mail_str_null(&s->passwd);
     }
 
-    b->last = ngx_cpymem(b->last, "Auth-Protocol: ",
-                         sizeof("Auth-Protocol: ") - 1);
-    b->last = ngx_cpymem(b->last, cscf->protocol->name.data,
-                         cscf->protocol->name.len);
-    *b->last++ = CR; *b->last++ = LF;
+    p = ngx_safe_cpymem(p, "Auth-Protocol: ", sizeof("Auth-Protocol: ") - 1);
+    p = ngx_safe_cpymem(p, cscf->protocol->name.data, cscf->protocol->name.len);
+    *p++ = CR; *p++ = LF;
 
-    b->last = ngx_sprintf(b->last, "Auth-Login-Attempt: %ui" CRLF,
-                          s->login_attempt);
+    NGX_SAFE_SNPRINTF(&n, p, b->end - p, "Auth-Login-Attempt: %ui" CRLF,
+                      NGX_SAFE_UINT(s->login_attempt));
+    p += n;
 
-    b->last = ngx_cpymem(b->last, "Client-IP: ", sizeof("Client-IP: ") - 1);
-    b->last = ngx_copy(b->last, s->connection->addr_text.data,
-                       s->connection->addr_text.len);
-    *b->last++ = CR; *b->last++ = LF;
+    p = ngx_safe_cpymem(p, "Client-IP: ", sizeof("Client-IP: ") - 1);
+    p = ngx_safe_cpymem(p, c->addr_text.data, c->addr_text.len);
+    *p++ = CR; *p++ = LF;
 
     if (s->host.len) {
-        b->last = ngx_cpymem(b->last, "Client-Host: ",
-                             sizeof("Client-Host: ") - 1);
-        b->last = ngx_copy(b->last, s->host.data, s->host.len);
-        *b->last++ = CR; *b->last++ = LF;
+        p = ngx_safe_cpymem(p, "Client-Host: ", sizeof("Client-Host: ") - 1);
+        p = ngx_safe_cpymem(p, s->host.data, s->host.len);
+        *p++ = CR; *p++ = LF;
     }
 
-    if (c->proxy_protocol) {
-        b->last = ngx_cpymem(b->last, "Proxy-Protocol-Addr: ",
-                             sizeof("Proxy-Protocol-Addr: ") - 1);
-        b->last = ngx_copy(b->last, c->proxy_protocol->src_addr.data,
-                           c->proxy_protocol->src_addr.len);
-        *b->last++ = CR; *b->last++ = LF;
+    if (pp) {
+        p = ngx_safe_cpymem(p, "Proxy-Protocol-Addr: ",
+                            sizeof("Proxy-Protocol-Addr: ") - 1);
+        p = ngx_safe_cpymem(p, pp->src_addr.data, pp->src_addr.len);
+        *p++ = CR; *p++ = LF;
 
-        b->last = ngx_sprintf(b->last, "Proxy-Protocol-Port: %d" CRLF,
-                              c->proxy_protocol->src_port);
+        NGX_SAFE_SNPRINTF(&n, p, b->end - p, "Proxy-Protocol-Port: %d" CRLF,
+                          NGX_SAFE_CINT(pp->src_port));
+        p += n;
 
-        b->last = ngx_cpymem(b->last, "Proxy-Protocol-Server-Addr: ",
-                             sizeof("Proxy-Protocol-Server-Addr: ") - 1);
-        b->last = ngx_copy(b->last, c->proxy_protocol->dst_addr.data,
-                           c->proxy_protocol->dst_addr.len);
-        *b->last++ = CR; *b->last++ = LF;
+        p = ngx_safe_cpymem(p, "Proxy-Protocol-Server-Addr: ",
+                            sizeof("Proxy-Protocol-Server-Addr: ") - 1);
+        p = ngx_safe_cpymem(p, pp->dst_addr.data, pp->dst_addr.len);
+        *p++ = CR; *p++ = LF;
 
-        b->last = ngx_sprintf(b->last, "Proxy-Protocol-Server-Port: %d" CRLF,
-                              c->proxy_protocol->dst_port);
+        NGX_SAFE_SNPRINTF(&n, p, b->end - p,
+                          "Proxy-Protocol-Server-Port: %d" CRLF,
+                          NGX_SAFE_CINT(pp->dst_port));
+        p += n;
     }
 
     if (s->auth_method == NGX_MAIL_AUTH_NONE) {
 
         /* HELO, MAIL FROM, and RCPT TO can't contain CRLF, no need to escape */
 
-        b->last = ngx_cpymem(b->last, "Auth-SMTP-Helo: ",
-                             sizeof("Auth-SMTP-Helo: ") - 1);
-        b->last = ngx_copy(b->last, s->smtp_helo.data, s->smtp_helo.len);
-        *b->last++ = CR; *b->last++ = LF;
+        p = ngx_safe_cpymem(p, "Auth-SMTP-Helo: ",
+                            sizeof("Auth-SMTP-Helo: ") - 1);
+        p = ngx_safe_cpymem(p, s->smtp_helo.data, s->smtp_helo.len);
+        *p++ = CR; *p++ = LF;
 
-        b->last = ngx_cpymem(b->last, "Auth-SMTP-From: ",
-                             sizeof("Auth-SMTP-From: ") - 1);
-        b->last = ngx_copy(b->last, s->smtp_from.data, s->smtp_from.len);
-        *b->last++ = CR; *b->last++ = LF;
+        p = ngx_safe_cpymem(p, "Auth-SMTP-From: ",
+                            sizeof("Auth-SMTP-From: ") - 1);
+        p = ngx_safe_cpymem(p, s->smtp_from.data, s->smtp_from.len);
+        *p++ = CR; *p++ = LF;
 
-        b->last = ngx_cpymem(b->last, "Auth-SMTP-To: ",
-                             sizeof("Auth-SMTP-To: ") - 1);
-        b->last = ngx_copy(b->last, s->smtp_to.data, s->smtp_to.len);
-        *b->last++ = CR; *b->last++ = LF;
+        p = ngx_safe_cpymem(p, "Auth-SMTP-To: ", sizeof("Auth-SMTP-To: ") - 1);
+        p = ngx_safe_cpymem(p, s->smtp_to.data, s->smtp_to.len);
+        *p++ = CR; *p++ = LF;
 
     }
 
 #if (NGX_MAIL_SSL)
 
     if (c->ssl) {
-        b->last = ngx_cpymem(b->last, "Auth-SSL: on" CRLF,
+        p = ngx_safe_cpymem(p, "Auth-SSL: on" CRLF,
                              sizeof("Auth-SSL: on" CRLF) - 1);
 
         if (protocol.len) {
-            b->last = ngx_cpymem(b->last, "Auth-SSL-Protocol: ",
+            p = ngx_safe_cpymem(p, "Auth-SSL-Protocol: ",
                                  sizeof("Auth-SSL-Protocol: ") - 1);
-            b->last = ngx_copy(b->last, protocol.data, protocol.len);
-            *b->last++ = CR; *b->last++ = LF;
+            p = ngx_safe_cpymem(p, protocol.data, protocol.len);
+            *p++ = CR; *p++ = LF;
         }
 
         if (cipher.len) {
-            b->last = ngx_cpymem(b->last, "Auth-SSL-Cipher: ",
+            p = ngx_safe_cpymem(p, "Auth-SSL-Cipher: ",
                                  sizeof("Auth-SSL-Cipher: ") - 1);
-            b->last = ngx_copy(b->last, cipher.data, cipher.len);
-            *b->last++ = CR; *b->last++ = LF;
+            p = ngx_safe_cpymem(p, cipher.data, cipher.len);
+            *p++ = CR; *p++ = LF;
         }
 
         if (verify.len) {
-            b->last = ngx_cpymem(b->last, "Auth-SSL-Verify: ",
+            p = ngx_safe_cpymem(p, "Auth-SSL-Verify: ",
                                  sizeof("Auth-SSL-Verify: ") - 1);
-            b->last = ngx_copy(b->last, verify.data, verify.len);
-            *b->last++ = CR; *b->last++ = LF;
+            p = ngx_safe_cpymem(p, verify.data, verify.len);
+            *p++ = CR; *p++ = LF;
         }
 
         if (subject.len) {
-            b->last = ngx_cpymem(b->last, "Auth-SSL-Subject: ",
+            p = ngx_safe_cpymem(p, "Auth-SSL-Subject: ",
                                  sizeof("Auth-SSL-Subject: ") - 1);
-            b->last = ngx_copy(b->last, subject.data, subject.len);
-            *b->last++ = CR; *b->last++ = LF;
+            p = ngx_safe_cpymem(p, subject.data, subject.len);
+            *p++ = CR; *p++ = LF;
         }
 
         if (issuer.len) {
-            b->last = ngx_cpymem(b->last, "Auth-SSL-Issuer: ",
+            p = ngx_safe_cpymem(p, "Auth-SSL-Issuer: ",
                                  sizeof("Auth-SSL-Issuer: ") - 1);
-            b->last = ngx_copy(b->last, issuer.data, issuer.len);
-            *b->last++ = CR; *b->last++ = LF;
+            p = ngx_safe_cpymem(p, issuer.data, issuer.len);
+            *p++ = CR; *p++ = LF;
         }
 
         if (serial.len) {
-            b->last = ngx_cpymem(b->last, "Auth-SSL-Serial: ",
+            p = ngx_safe_cpymem(p, "Auth-SSL-Serial: ",
                                  sizeof("Auth-SSL-Serial: ") - 1);
-            b->last = ngx_copy(b->last, serial.data, serial.len);
-            *b->last++ = CR; *b->last++ = LF;
+            p = ngx_safe_cpymem(p, serial.data, serial.len);
+            *p++ = CR; *p++ = LF;
         }
 
         if (fingerprint.len) {
-            b->last = ngx_cpymem(b->last, "Auth-SSL-Fingerprint: ",
+            p = ngx_safe_cpymem(p, "Auth-SSL-Fingerprint: ",
                                  sizeof("Auth-SSL-Fingerprint: ") - 1);
-            b->last = ngx_copy(b->last, fingerprint.data, fingerprint.len);
-            *b->last++ = CR; *b->last++ = LF;
+            p = ngx_safe_cpymem(p, fingerprint.data, fingerprint.len);
+            *p++ = CR; *p++ = LF;
         }
 
         if (cert.len) {
-            b->last = ngx_cpymem(b->last, "Auth-SSL-Cert: ",
+            p = ngx_safe_cpymem(p, "Auth-SSL-Cert: ",
                                  sizeof("Auth-SSL-Cert: ") - 1);
-            b->last = ngx_copy(b->last, cert.data, cert.len);
-            *b->last++ = CR; *b->last++ = LF;
+            p = ngx_safe_cpymem(p, cert.data, cert.len);
+            *p++ = CR; *p++ = LF;
         }
     }
 
 #endif
 
     if (ahcf->header.len) {
-        b->last = ngx_copy(b->last, ahcf->header.data, ahcf->header.len);
+        p = ngx_safe_cpymem(p, ahcf->header.data, ahcf->header.len);
     }
 
     /* add "\r\n" at the header end */
-    *b->last++ = CR; *b->last++ = LF;
+    *p++ = CR; *p++ = LF;
+
+    ngx_safe_buf_set_data(b, 0, p - b->start);
 
 #if (NGX_DEBUG_MAIL_PASSWD)
-    ngx_log_debug2(NGX_LOG_DEBUG_MAIL, s->connection->log, 0,
-                   "mail auth http header:%N\"%*s\"",
-                   (size_t) (b->last - b->pos), b->pos);
+    NGX_SAFE_LOG_DEBUG(NGX_LOG_DEBUG_MAIL, c->log, 0,
+                       "mail auth http header:%N\"%*s\"",
+                       NGX_SAFE_BYTES(b->pos, (size_t) (b->last - b->pos)));
 #endif
 
     return b;
@@ -1479,6 +1733,7 @@ static ngx_int_t
 ngx_mail_auth_http_escape(ngx_pool_t *pool, ngx_str_t *text, ngx_str_t *escaped)
 {
     u_char     *p;
+    size_t      len;
     uintptr_t   n;
 
     n = ngx_escape_uri(NULL, text->data, text->len, NGX_ESCAPE_MAIL_AUTH);
@@ -1488,27 +1743,60 @@ ngx_mail_auth_http_escape(ngx_pool_t *pool, ngx_str_t *text, ngx_str_t *escaped)
         return NGX_OK;
     }
 
-    escaped->len = text->len + n * 2;
+    len = text->len + n * 2;
 
-    p = ngx_pnalloc(pool, escaped->len);
+    p = ngx_pnalloc(pool, len);
     if (p == NULL) {
         return NGX_ERROR;
     }
 
     (void) ngx_escape_uri(p, text->data, text->len, NGX_ESCAPE_MAIL_AUTH);
 
-    escaped->data = p;
+    ngx_safe_str_set(escaped, p, len);
 
     return NGX_OK;
 }
 
 
-static void *
+/* the configuration file's name, a NUL-terminated block of the cycle */
+static u_char *
+ngx_mail_auth_http_conf_file(ngx_conf_t *cf)
+{
+    return cf->conf_file->file.name.data;
+}
+
+
+__unsafe static const char *__null_terminated
+ngx_mail_auth_http_file(ngx_mail_auth_http_conf_t *ahcf)
+{
+    return __unsafe_forge_null_terminated(const char *, ahcf->file);
+}
+
+
+/* a new conf in the configuration pool (the pool-block rule refuses its
+   _Unchecked fields) */
+__unsafe static ngx_mail_auth_http_conf_t *_Nullable
+ngx_mail_auth_http_conf_alloc(ngx_conf_t *cf)
+{
+    return ngx_pcalloc(cf->pool, sizeof(ngx_mail_auth_http_conf_t));
+}
+
+
+static ngx_array_t *_Nullable
+ngx_mail_auth_http_headers(ngx_mail_auth_http_conf_t *ahcf)
+{
+    __unsafe {
+        return ahcf->headers;
+    }
+}
+
+
+static void *_Nullable
 ngx_mail_auth_http_create_conf(ngx_conf_t *cf)
 {
     ngx_mail_auth_http_conf_t  *ahcf;
 
-    ahcf = ngx_pcalloc(cf->pool, sizeof(ngx_mail_auth_http_conf_t));
+    ahcf = ngx_mail_auth_http_conf_alloc(cf);
     if (ahcf == NULL) {
         return NULL;
     }
@@ -1516,22 +1804,23 @@ ngx_mail_auth_http_create_conf(ngx_conf_t *cf)
     ahcf->timeout = NGX_CONF_UNSET_MSEC;
     ahcf->pass_client_cert = NGX_CONF_UNSET;
 
-    ahcf->file = cf->conf_file->file.name.data;
+    ahcf->file = ngx_mail_auth_http_conf_file(cf);
     ahcf->line = cf->conf_file->line;
 
-    return ahcf;
+    return ngx_mail_auth_http_conf_of_to_void(ahcf);
 }
 
 
-static char *
+static char *_Nullable
 ngx_mail_auth_http_merge_conf(ngx_conf_t *cf, void *parent, void *child)
 {
-    ngx_mail_auth_http_conf_t *prev = parent;
-    ngx_mail_auth_http_conf_t *conf = child;
+    ngx_mail_auth_http_conf_t *prev = ngx_mail_auth_http_conf_of(parent);
+    ngx_mail_auth_http_conf_t *conf = ngx_mail_auth_http_conf_of(child);
 
-    u_char           *p;
+    u_char           *p, *start;
     size_t            len;
-    ngx_uint_t        i;
+    ngx_uint_t        i, nelts;
+    ngx_array_t      *_Nullable headers;
     ngx_table_elt_t  *header;
 
     if (conf->peer == NULL) {
@@ -1540,11 +1829,12 @@ ngx_mail_auth_http_merge_conf(ngx_conf_t *cf, void *parent, void *child)
         conf->uri = prev->uri;
 
         if (conf->peer == NULL) {
-            ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                          "no \"auth_http\" is defined for server in %s:%ui",
-                          conf->file, conf->line);
+            NGX_SAFE_LOG(NGX_LOG_EMERG, cf->log, 0,
+                         "no \"auth_http\" is defined for server in %s:%ui",
+                         NGX_SAFE_CSTR(ngx_mail_auth_http_file(conf)),
+                         NGX_SAFE_UINT(conf->line));
 
-            return NGX_CONF_ERROR;
+            return ngx_safe_conf_error();
         }
     }
 
@@ -1557,61 +1847,76 @@ ngx_mail_auth_http_merge_conf(ngx_conf_t *cf, void *parent, void *child)
         conf->header = prev->header;
     }
 
-    if (conf->headers && conf->header.len == 0) {
+    headers = ngx_mail_auth_http_headers(conf);
+
+    if (headers && conf->header.len == 0) {
         len = 0;
-        header = conf->headers->elts;
-        for (i = 0; i < conf->headers->nelts; i++) {
+        header = ngx_safe_table_elt_array_elts(headers);
+        nelts = headers->nelts;
+        for (i = 0; i < nelts; i++) {
             len += header[i].key.len + 2 + header[i].value.len + 2;
         }
 
-        p = ngx_pnalloc(cf->pool, len);
-        if (p == NULL) {
-            return NGX_CONF_ERROR;
+        start = ngx_pnalloc(cf->pool, len);
+        if (start == NULL) {
+            return ngx_safe_conf_error();
         }
 
-        conf->header.len = len;
-        conf->header.data = p;
+        p = start;
 
-        for (i = 0; i < conf->headers->nelts; i++) {
-            p = ngx_cpymem(p, header[i].key.data, header[i].key.len);
+        for (i = 0; i < nelts; i++) {
+            p = ngx_safe_cpymem(p, header[i].key.data, header[i].key.len);
             *p++ = ':'; *p++ = ' ';
-            p = ngx_cpymem(p, header[i].value.data, header[i].value.len);
+            p = ngx_safe_cpymem(p, header[i].value.data, header[i].value.len);
             *p++ = CR; *p++ = LF;
         }
+
+        ngx_safe_str_set(&conf->header, start, len);
     }
 
     return NGX_CONF_OK;
 }
 
 
-static char *
+/* ngx_parse_url's error, a string literal, and its addresses, blocks of the
+   configuration pool */
+__unsafe static const char *__null_terminated _Nullable
+ngx_mail_auth_http_url_err(ngx_url_t *u)
+{
+    return __unsafe_forge_null_terminated(const char *, u->err);
+}
+
+
+static char *_Nullable
 ngx_mail_auth_http(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
-    ngx_mail_auth_http_conf_t *ahcf = conf;
+    ngx_mail_auth_http_conf_t *ahcf = ngx_mail_auth_http_conf_of(conf);
 
-    ngx_str_t  *value;
-    ngx_url_t   u;
+    ngx_str_t   *value;
+    ngx_url_t    u = { 0 };
+    const char  *__null_terminated _Nullable err;
 
-    value = cf->args->elts;
-
-    ngx_memzero(&u, sizeof(ngx_url_t));
+    value = ngx_safe_conf_args(cf);
 
     u.url = value[1];
     u.default_port = 80;
     u.uri_part = 1;
 
-    if (ngx_strncmp(u.url.data, "http://", 7) == 0) {
-        u.url.len -= 7;
-        u.url.data += 7;
+    /* nginx's strncmp stops at the NUL a directive's word ends with */
+    if (u.url.len >= 7 && ngx_memcmp(u.url.data, "http://", 7) == 0) {
+        ngx_safe_str_set(&u.url, u.url.data + 7, u.url.len - 7);
     }
 
     if (ngx_parse_url(cf->pool, &u) != NGX_OK) {
-        if (u.err) {
-            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                               "%s in auth_http \"%V\"", u.err, &u.url);
+        err = ngx_mail_auth_http_url_err(&u);
+
+        if (err) {
+            NGX_SAFE_CONF_LOG(NGX_LOG_EMERG, cf, 0,
+                              "%s in auth_http \"%V\"", NGX_SAFE_CSTR(err),
+                              NGX_SAFE_STR(&u.url));
         }
 
-        return NGX_CONF_ERROR;
+        return ngx_safe_conf_error();
     }
 
     ahcf->peer = u.addrs;
@@ -1620,40 +1925,59 @@ ngx_mail_auth_http(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         ahcf->host_header = u.host;
 
     } else {
-        ngx_str_set(&ahcf->host_header, "localhost");
+        ahcf->host_header = ngx_mail_auth_http_localhost;
     }
 
     ahcf->uri = u.uri;
 
     if (ahcf->uri.len == 0) {
-        ngx_str_set(&ahcf->uri, "/");
+        ahcf->uri = ngx_mail_auth_http_root;
     }
 
     return NGX_CONF_OK;
 }
 
 
-static char *
-ngx_mail_auth_http_header(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+/* the conf's array of headers, made in the configuration pool */
+static ngx_int_t
+ngx_mail_auth_http_headers_init(ngx_conf_t *cf, ngx_mail_auth_http_conf_t *ahcf)
 {
-    ngx_mail_auth_http_conf_t *ahcf = conf;
-
-    ngx_str_t        *value;
-    ngx_table_elt_t  *header;
-
     if (ahcf->headers == NULL) {
-        ahcf->headers = ngx_array_create(cf->pool, 1, sizeof(ngx_table_elt_t));
+        ahcf->headers = ngx_array_create(cf->pool, 1,
+                                         sizeof(ngx_table_elt_t));
         if (ahcf->headers == NULL) {
-            return NGX_CONF_ERROR;
+            return NGX_ERROR;
         }
     }
 
-    header = ngx_array_push(ahcf->headers);
-    if (header == NULL) {
-        return NGX_CONF_ERROR;
+    return NGX_OK;
+}
+
+
+static char *_Nullable
+ngx_mail_auth_http_header(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_mail_auth_http_conf_t *ahcf = ngx_mail_auth_http_conf_of(conf);
+
+    ngx_str_t        *value;
+    ngx_array_t      *_Nullable headers;
+    ngx_table_elt_t  *_Nullable header;
+
+    if (ngx_mail_auth_http_headers_init(cf, ahcf) != NGX_OK) {
+        return ngx_safe_conf_error();
     }
 
-    value = cf->args->elts;
+    headers = ngx_mail_auth_http_headers(ahcf);
+    if (headers == NULL) {
+        return ngx_safe_conf_error();
+    }
+
+    header = ngx_safe_table_elt_array_push(headers);
+    if (header == NULL) {
+        return ngx_safe_conf_error();
+    }
+
+    value = ngx_safe_conf_args(cf);
 
     header->key = value[1];
     header->value = value[2];

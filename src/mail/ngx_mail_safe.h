@@ -149,6 +149,17 @@ ngx_mail_set_event_handler(ngx_event_t *ev, void (*h)(ngx_event_t *ev))
 }
 
 
+/* ngx_str_null: no bytes, at null */
+NGX_SAFE_FN void
+ngx_mail_str_null(ngx_str_t *s)
+{
+    __unsafe {
+        s->len = 0;
+        s->data = NULL;
+    }
+}
+
+
 /* sends s->out; may close c (on an error, a timeout, or s->quit) */
 NGX_SAFE_FN void
 ngx_mail_send_conn(ngx_connection_t *c)
