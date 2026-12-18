@@ -148,10 +148,10 @@ typedef struct {
 typedef struct {
     ngx_file_t            file;
 
-    u_char               *_Nullable __bidi_indexable buffer;
-    u_char               *_Nullable __bidi_indexable buffer_start;
-    u_char               *_Nullable __bidi_indexable buffer_pos;
-    u_char               *_Nullable __bidi_indexable buffer_end;
+    u_char               *_Nullable __bidi_indexable _In_pool buffer;
+    u_char               *_Nullable __bidi_indexable _In_pool buffer_start;
+    u_char               *_Nullable __bidi_indexable _In_pool buffer_pos;
+    u_char               *_Nullable __bidi_indexable _In_pool buffer_end;
     size_t                buffer_size;
 
     off_t                 offset;
@@ -160,14 +160,14 @@ typedef struct {
     ngx_uint_t            start;
     ngx_uint_t            length;
     uint32_t              timescale;
-    ngx_http_request_t   *request;
+    ngx_http_request_t   *_In_pool request;
     ngx_array_t           trak;
     ngx_http_mp4_trak_t   traks[2];
 
     size_t                ftyp_size;
     size_t                moov_size;
 
-    ngx_chain_t          *out;
+    ngx_chain_t          *_In_pool out;
     ngx_chain_t           ftyp_atom;
     ngx_chain_t           moov_atom;
     ngx_chain_t           mvhd_atom;
