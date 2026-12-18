@@ -24,6 +24,14 @@
 #include <ngx_safe_c.h>
 
 
+/* a plain clang asks for a nullability mark on every pointer of a header that
+   has one; Safe C reads an unmarked pointer as non-null */
+#ifndef __SAFE_C__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wnullability-completeness"
+#endif
+
+
 /* one per C type a conversion reads; the comment is the conversion */
 typedef enum {
     NGX_SAFE_ARG_NONE = 0,  /* leads every argument list */
@@ -87,6 +95,19 @@ ngx_safe_arg_bytes_(const u_char *__counted_by(n) p, size_t n)
 }
 
 
+
+/*
+ * A _Static string, such as ngx_temp_file_t's warn: _Static points at a
+ * string literal or a global, and only use it for one that holds literals,
+ * which end in a NUL
+ */
+static inline uintptr_t
+ngx_safe_arg_static_(const char *__single _Static s)
+{
+    return (uintptr_t) s;
+}
+
+
 /* each value is cast to the C type its conversion reads */
 #define NGX_SAFE_ARG_I_(k, T, v)                                              \
     { .kind = (k), .i = (T) (v) }
@@ -97,6 +118,8 @@ ngx_safe_arg_bytes_(const u_char *__counted_by(n) p, size_t n)
     { .kind = NGX_SAFE_ARG_STR, .p = ngx_safe_arg_str_(s) }
 #define NGX_SAFE_CSTR(s)                                                      \
     { .kind = NGX_SAFE_ARG_CSTR, .p = ngx_safe_arg_cstr_(s) }
+#define NGX_SAFE_STATIC_CSTR(s)                                               \
+    { .kind = NGX_SAFE_ARG_CSTR, .p = ngx_safe_arg_static_(s) }
 #define NGX_SAFE_BYTES(b, n)                                                  \
     { .kind = NGX_SAFE_ARG_BYTES, .p = ngx_safe_arg_bytes_(b, n), .len = (n) }
 
@@ -199,6 +222,11 @@ size_t ngx_safe_snprintf_args(u_char *__counted_by(max) buf, size_t max,
         *(len) = ngx_safe_snprintf_args(buf, max, "" fmt "", ngx_safe_args_,  \
                                         NGX_SAFE_NARGS_);                     \
     } while (0)
+
+
+#ifndef __SAFE_C__
+#pragma clang diagnostic pop
+#endif
 
 
 #endif /* _NGX_SAFE_LOG_H_INCLUDED_ */

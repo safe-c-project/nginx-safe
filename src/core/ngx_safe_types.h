@@ -26,6 +26,14 @@
 #include <ngx_safe_c.h>
 
 
+/* a plain clang asks for a nullability mark on every pointer of a header that
+   has one; Safe C reads an unmarked pointer as non-null */
+#ifndef __SAFE_C__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wnullability-completeness"
+#endif
+
+
 /* the made functions may go unused in a file; they are static */
 #define NGX_SAFE_FN  static inline __attribute__((unused))
 
@@ -578,6 +586,11 @@ NGX_CONF_SLOT_OF(ngx_safe_conf_str, ngx_str_t)
 
 
 NGX_SAFE_END
+
+
+#ifndef __SAFE_C__
+#pragma clang diagnostic pop
+#endif
 
 
 #endif /* _NGX_SAFE_TYPES_H_INCLUDED_ */
