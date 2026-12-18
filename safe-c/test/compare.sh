@@ -12,7 +12,8 @@ for f in "$T"/www/*.mp4; do
     a=$(curl -s -o "$OUT/p" -w "%{http_code}" "http://127.0.0.1:18080/$b?$q")
     c=$(curl -s -o "$OUT/s" -w "%{http_code}" "http://127.0.0.1:18081/$b?$q")
     total=$((total+1))
-    if [ "$a" = "$c" ] && cmp -s "$OUT/p" "$OUT/s"; then same=$((same+1)); row="$row | $a ok"; else row="$row | $a/$c DIFF"; fi
+    # 000 is no response: a server that is down matches the other only by accident
+    if [ "$a" != 000 ] && [ "$a" = "$c" ] && cmp -s "$OUT/p" "$OUT/s"; then same=$((same+1)); row="$row | $a ok"; else row="$row | $a/$c DIFF"; fi
   done
   echo "$row"
 done
