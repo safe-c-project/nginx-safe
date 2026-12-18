@@ -7,6 +7,8 @@
 set -uo pipefail
 T=$(cd "$(dirname "$0")" && pwd); R=$(cd "$T/../.." && pwd)
 B=${1:-safe}
+# a missing build must fail the run, not compare an empty response with an empty response
+for v in plain "$B"; do [ -x "$R/objs-$v/nginx" ] || { echo "no objs-$v/nginx" >&2; exit 1; }; done
 OUT=$T/out/mail; rm -rf "$OUT"; mkdir -p "$OUT"
 CASES="ok fail wait smtpcode down garbage escape"
 
@@ -94,4 +96,8 @@ for f in auth.log upstream.log garbage.log; do
   if cmp -s <(norm "$T/run/mail-plain/logs/$f") <(norm "$T/run/mail-$B/logs/$f"); then same=$((same+1)); echo "$f | ok"; else echo "$f | DIFF"; fi
 done
 echo "match $same/$total"
-grep -h "signal\|Bounds\|AddressSanitizer\|alert\|emerg" "$T"/run/mail-*/logs/error.log | head
+# the exit status says whether the builds matched with no trap (it was head's, always 0)
+traps=$(grep -h "exited on signal\|Bounds\|AddressSanitizer\|alert\|emerg" \
+  "$T/run/mail-plain/logs/error.log" "$T/run/mail-$B/logs/error.log")
+[ -z "$traps" ] || { echo "$traps" | head; exit 1; }
+[ $same = $total ]

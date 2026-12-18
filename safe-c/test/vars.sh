@@ -7,6 +7,8 @@
 set -uo pipefail
 T=$(cd "$(dirname "$0")" && pwd); R=$(cd "$T/../.." && pwd)
 B=${1:-safe}
+# a missing build must fail the run, not compare an empty response with an empty response
+for v in plain "$B"; do [ -x "$R/objs-$v/nginx" ] || { echo "no objs-$v/nginx" >&2; exit 1; }; done
 P=18300
 OUT=$T/out/vars; rm -rf "$OUT"; mkdir -p "$OUT"
 LONG=$(printf 'v%.0s' $(seq 1 4000))
@@ -97,4 +99,9 @@ for c in $CASES; do
   echo "$c | $(wc -c < "$OUT/$c.$B.resp" | tr -d ' ') bytes | $r"
 done
 echo "match $same/$total"
-LC_ALL=C grep -h "exited on signal\|Bounds\|AddressSanitizer\|\[alert\]\|\[emerg\]" "$T"/run/vars-*/logs/error.log | head
+# the exit status says whether the builds matched with no trap (the pipeline's grep
+# status was the exit status before, 1 when there was no trap)
+traps=$(LC_ALL=C grep -h "exited on signal\|Bounds\|AddressSanitizer\|\[alert\]\|\[emerg\]" \
+  "$T/run/vars-plain/logs/error.log" "$T/run/vars-$B/logs/error.log")
+[ -z "$traps" ] || { echo "$traps" | head; exit 1; }
+[ $same = $total ]

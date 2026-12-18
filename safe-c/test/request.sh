@@ -7,6 +7,8 @@
 set -uo pipefail
 T=$(cd "$(dirname "$0")" && pwd); R=$(cd "$T/../.." && pwd)
 B=${1:-safe}
+# a missing build must fail the run, not compare an empty response with an empty response
+for v in plain "$B"; do [ -x "$R/objs-$v/nginx" ] || { echo "no objs-$v/nginx" >&2; exit 1; }; done
 P=18400
 OUT=$T/out/request; rm -rf "$OUT"; mkdir -p "$OUT"
 CASES="keepalive pipelined body_length body_chunked early_close early_close_body large_headers
