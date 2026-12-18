@@ -7,6 +7,7 @@
 #include <ngx_config.h>
 #include <ngx_core.h>
 #include <ngx_http.h>
+#include "ngx_http_mp4_safe_c.h"
 
 
 #define NGX_HTTP_MP4_TRAK_ATOM     0

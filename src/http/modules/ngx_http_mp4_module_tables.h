@@ -6,7 +6,9 @@
  * ngx_http_mp4_module.c, after the functions they name are declared.
  */
 
+#ifdef __SAFE_C__
 #pragma clang safe_c legacy
+#endif
 
 
 /*
