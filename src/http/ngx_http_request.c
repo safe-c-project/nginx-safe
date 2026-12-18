@@ -3163,7 +3163,8 @@ ngx_http_terminal_posted_request(ngx_http_request_t *r)
 {
     ngx_http_ephemeral_t  *e;
 
-    e = ngx_http_ephemeral(r);
+    /* ngx_http_ephemeral's &r->uri_start has the bounds of one pointer */
+    e = __unsafe_forge_single(ngx_http_ephemeral_t *, ngx_http_ephemeral(r));
 
     return &e->terminal_posted_request;
 }
