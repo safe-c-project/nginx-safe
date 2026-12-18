@@ -235,6 +235,23 @@ char *_Nullable ngx_conf_set_path_slot(ngx_conf_t *cf, ngx_command_t *cmd, void 
 char *_Nullable ngx_conf_set_access_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 char *_Nullable ngx_conf_set_msec_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 char *_Nullable ngx_conf_set_flag_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+/* from ngx_conf_file.h: a directive of a module's static table. post is
+   whatever its set handler reads (a ngx_conf_post_t, an enum table); only
+   nginx's configuration code follows it */
+struct ngx_command_s {
+    ngx_str_t             name;
+    ngx_uint_t            type;
+    char               *(*set)(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+    ngx_uint_t            conf;
+    ngx_uint_t            offset;
+    const void           *_Unchecked _Nullable post;
+};
+
+/* set by its initializer and only read: nginx's conf code calls its handler */
+__unsafe extern ngx_conf_post_t  ngx_conf_size_nonzero_post;
+
+char *_Nullable ngx_conf_set_size_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+char *_Nullable ngx_conf_set_enum_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 /* from ngx_file.h. data is the owning module's and only compared; conf_file is
    the configuration file name, read only by log messages */
 typedef struct {
@@ -355,7 +372,9 @@ ngx_int_t ngx_get_full_name(ngx_pool_t *pool, ngx_str_t *prefix, ngx_str_t *name
    put there (an http connection or a request, a mail session), read and set
    only through typed accessors in ngx_safe_types.h. The connection itself is
    an element of the cycle's connections array, not a pool block: closing it
-   destroys pool, never the struct. buffer is null until a module makes one;
+   destroys pool, never the struct. pool is the connection's own (an accepted one's; a
+   peer's is lent the client's), so a borrow of a block of it ends when the connection
+   is passed to a call that may change it. buffer is null until a module makes one;
    accepting a connection sets both its addresses. */
 struct ngx_connection_s {
     void               *_Unchecked _Nullable data;
@@ -375,7 +394,7 @@ struct ngx_connection_s {
 
     ngx_log_t          *log;
 
-    ngx_pool_t         *pool;
+    ngx_pool_t         *_Owned _Nullable pool;
 
     int                 type;
 

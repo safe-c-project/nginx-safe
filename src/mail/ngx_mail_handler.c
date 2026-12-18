@@ -94,15 +94,6 @@ ngx_mail_log_ctx_alloc(ngx_connection_t *c)
 }
 
 
-/* c->pool is the connection's own (ngx_event_accept made it); nginx's struct
-   does not say it owns it, and only ngx_mail_close_connection frees it */
-__unsafe static void
-ngx_mail_destroy_connection_pool(ngx_pool_t *pool)
-{
-    ngx_destroy_pool(pool);
-}
-
-
 /* the protocol's handlers take the session and its connection: a call
    through the protocol's function pointers, with the session c->data */
 __unsafe static void
@@ -1178,7 +1169,7 @@ ngx_mail_internal_server_error(ngx_connection_t *c)
 void
 ngx_mail_close_connection(ngx_connection_t *c)
 {
-    ngx_pool_t  *pool;
+    ngx_pool_t  *_Owned _Nullable pool;
 
     NGX_SAFE_LOG_DEBUG(NGX_LOG_DEBUG_MAIL, c->log, 0,
                        "close mail connection: %d", NGX_SAFE_CINT(c->fd));
@@ -1200,11 +1191,15 @@ ngx_mail_close_connection(ngx_connection_t *c)
 
     c->destroyed = 1;
 
-    pool = c->pool;
+    /* nginx left c->pool pointing at the destroyed pool; ngx_close_connection
+       does not read it, and ngx_get_connection zeroes it on reuse */
+    pool = _Take(c->pool);
 
     ngx_close_connection(c);
 
-    ngx_mail_destroy_connection_pool(pool);
+    if (pool) {
+        ngx_destroy_pool(pool);
+    }
 }
 
 

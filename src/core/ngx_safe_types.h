@@ -646,7 +646,8 @@ ngx_safe_worker_exiting(void)
 #endif
 
 
-static inline ngx_pool_t *
+/* null only once the connection is closed */
+static inline ngx_pool_t *_Nullable
 ngx_safe_connection_pool(ngx_connection_t *c)
 {
     return c->pool;
