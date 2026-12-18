@@ -11,7 +11,8 @@ FILES=${SAFE_C_FILES:-src/core/ngx_file.c src/core/ngx_safe_log.c src/http/ngx_h
 if grep -n "ngx_safe_arg_t\|NGX_SAFE_ARG_[A-Z]" $(printf "%s\n" $FILES | grep -v ngx_safe_log); then
   echo "error: build log arguments with the NGX_SAFE_* macros, not by hand" >&2; exit 1
 fi
-exec $SAFECC -fsyntax-only -fsafe-c -ferror-limit=0 -pipe -O -Wall -Wextra -Wpointer-arith -Wconditional-uninitialized \
+# SAFE_C_ACTION replaces -fsyntax-only (safe-c/cve/run.sh emits IR to see where bounds checks are)
+exec $SAFECC ${SAFE_C_ACTION:--fsyntax-only} -fsafe-c -ferror-limit=0 -pipe -O -Wall -Wextra -Wpointer-arith -Wconditional-uninitialized \
   -Wno-unused-parameter -Wno-deprecated-declarations -Werror -I safe-c/types -iquote src/core \
   -isystem src/core -isystem src/event -isystem src/event/modules -isystem src/event/quic -isystem src/os/unix \
   -isystem objs-safe -isystem src/http -isystem src/http/modules -isystem src/mail ${SAFE_C_FLAGS-} "$@" $FILES
