@@ -52,6 +52,10 @@ ngx_safe_arg_kind(u_char c, ngx_uint_t unsig, ngx_uint_t star)
         return unsig ? NGX_SAFE_ARG_NONE : NGX_SAFE_ARG_MSEC;
     case 'P':
         return unsig ? NGX_SAFE_ARG_NONE : NGX_SAFE_ARG_PID;
+    case 'l':
+        return unsig ? NGX_SAFE_ARG_ULONG : NGX_SAFE_ARG_LONG;
+    case 'A':
+        return unsig ? NGX_SAFE_ARG_UATOMIC : NGX_SAFE_ARG_ATOMIC;
     default:
         return NGX_SAFE_ARG_NONE;
     }
@@ -118,6 +122,18 @@ ngx_safe_put(u_char *__counted_by(max) buf, size_t max,
             break;
         case NGX_SAFE_ARG_SIZE:
             p = ngx_slprintf(buf, last, spec, (size_t) a->u);
+            break;
+        case NGX_SAFE_ARG_ATOMIC:
+            p = ngx_slprintf(buf, last, spec, (ngx_atomic_int_t) a->i);
+            break;
+        case NGX_SAFE_ARG_UATOMIC:
+            p = ngx_slprintf(buf, last, spec, (ngx_atomic_uint_t) a->u);
+            break;
+        case NGX_SAFE_ARG_LONG:
+            p = ngx_slprintf(buf, last, spec, (long) a->i);
+            break;
+        case NGX_SAFE_ARG_ULONG:
+            p = ngx_slprintf(buf, last, spec, (unsigned long) a->u);
             break;
         case NGX_SAFE_ARG_OFF:
             p = ngx_slprintf(buf, last, spec, (off_t) a->i);

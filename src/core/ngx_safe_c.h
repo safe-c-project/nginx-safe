@@ -61,6 +61,10 @@
 #define _Zeroed
 #define _Owned
 #define _Unchecked
+#define _Noescape
+/* _Take moves an owner out of a place and leaves null there */
+#define _Take(place)  ({ __typeof__(place) ngx_take_ = (place);               \
+                         (place) = NULL; ngx_take_; })
 
 #endif
 

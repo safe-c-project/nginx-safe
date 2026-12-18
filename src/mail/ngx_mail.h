@@ -385,18 +385,20 @@ ngx_int_t ngx_mail_starttls_only(ngx_mail_session_t *s, ngx_connection_t *c);
 
 void ngx_mail_init_connection(ngx_connection_t *c);
 
-ngx_int_t ngx_mail_salt(ngx_mail_session_t *s, ngx_connection_t *c,
+ngx_int_t ngx_mail_salt(ngx_mail_session_t *s, const ngx_connection_t *c,
     ngx_mail_core_srv_conf_t *cscf);
-ngx_int_t ngx_mail_auth_plain(ngx_mail_session_t *s, ngx_connection_t *c,
+ngx_int_t ngx_mail_auth_plain(ngx_mail_session_t *s, const ngx_connection_t *c,
     ngx_uint_t n);
 ngx_int_t ngx_mail_auth_login_username(ngx_mail_session_t *s,
-    ngx_connection_t *c, ngx_uint_t n);
+    const ngx_connection_t *c, ngx_uint_t n);
 ngx_int_t ngx_mail_auth_login_password(ngx_mail_session_t *s,
-    ngx_connection_t *c);
+    const ngx_connection_t *c);
 ngx_int_t ngx_mail_auth_cram_md5_salt(ngx_mail_session_t *s,
-    ngx_connection_t *c, char *prefix, size_t len);
-ngx_int_t ngx_mail_auth_cram_md5(ngx_mail_session_t *s, ngx_connection_t *c);
-ngx_int_t ngx_mail_auth_external(ngx_mail_session_t *s, ngx_connection_t *c,
+    const ngx_connection_t *c, char *prefix, size_t len);
+ngx_int_t ngx_mail_auth_cram_md5(ngx_mail_session_t *s,
+    const ngx_connection_t *c);
+ngx_int_t ngx_mail_auth_external(ngx_mail_session_t *s,
+    const ngx_connection_t *c,
     ngx_uint_t n);
 ngx_int_t ngx_mail_auth_parse(ngx_mail_session_t *s, ngx_connection_t *c);
 
@@ -405,6 +407,7 @@ ngx_int_t ngx_mail_read_command(ngx_mail_session_t *s, ngx_connection_t *c);
 void ngx_mail_auth(ngx_mail_session_t *s, ngx_connection_t *c);
 void ngx_mail_close_connection(ngx_connection_t *c);
 void ngx_mail_session_internal_server_error(ngx_mail_session_t *s);
+void ngx_mail_internal_server_error(ngx_connection_t *c);
 u_char *ngx_mail_log_error(ngx_log_t *log, u_char *buf, size_t len);
 
 
@@ -412,8 +415,8 @@ char *ngx_mail_capabilities(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 
 
 /* STUB */
-void ngx_mail_proxy_init(ngx_mail_session_t *s, ngx_addr_t *peer);
-void ngx_mail_auth_http_init(ngx_mail_session_t *s);
+void ngx_mail_proxy_init(ngx_connection_t *c, ngx_addr_t *peer);
+void ngx_mail_auth_http_init(ngx_connection_t *c);
 ngx_int_t ngx_mail_realip_handler(ngx_mail_session_t *s);
 /**/
 

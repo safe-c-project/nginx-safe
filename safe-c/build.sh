@@ -1,7 +1,6 @@
 #!/bin/bash
 # Build one nginx variant into objs-<variant>: plain | asan | safe.
-# Only safe differs in six rules: ngx_file.c, ngx_safe_log.c, ngx_http_variables.c, ngx_http_request.c,
-# ngx_http_mp4_module.c and ngx_mail_auth_http_module.c are compiled with -fsafe-c,
+# Only safe differs in the rules of SAFE_FILES, compiled with -fsafe-c,
 # nginx's own headers passed as -isystem (trusted, like a library) plus safe-c/types (the types file).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -28,25 +27,27 @@ if [ ! -f objs-$V/Makefile ]; then
     auto/configure $CONF --builddir=objs-$V --with-cc=$CC >/dev/null
   fi
 fi
+# The Safe C files, each with the include variables of its Makefile rule.
+SAFE_FILES="src/core/ngx_safe_log:CORE src/mail/ngx_mail_handler:MAIL src/mail/ngx_mail_auth_http_module:MAIL
+ src/mail/ngx_mail_proxy_module:MAIL"
 if [ $V = safe ]; then
   # Rewrite the compile rules of the Safe C files (once; the rewrite is idempotent). -I becomes
   # -isystem so nginx's headers are trusted declarations; safe-c/types holds the types files.
-  perl -0pi -e 's{\$\(CC\) -c \$\(CFLAGS\) \$\(CORE_INCS\) \$\(HTTP_INCS\) \\\n(\t\t-o objs-safe/src/http/modules/ngx_http_mp4_module\.o)}{\$(CC) -c \$(CFLAGS) -fsafe-c \$(SAFE_C_FLAGS) -I safe-c/types -iquote src/core \$(subst -I ,-isystem ,\$(CORE_INCS) \$(HTTP_INCS)) \\\n$1}' objs-$V/Makefile
-  perl -0pi -e 's{\$\(CC\) -c \$\(CFLAGS\) \$\(CORE_INCS\) \\\n(\t\t-o objs-safe/src/core/ngx_file\.o)}{\$(CC) -c \$(CFLAGS) -fsafe-c \$(SAFE_C_FLAGS) -I safe-c/types -iquote src/core \$(subst -I ,-isystem ,\$(CORE_INCS)) \\\n$1}' objs-$V/Makefile
-  perl -0pi -e 's{\$\(CC\) -c \$\(CFLAGS\) \$\(CORE_INCS\) \\\n(\t\t-o objs-safe/src/core/ngx_safe_log\.o)}{\$(CC) -c \$(CFLAGS) -fsafe-c \$(SAFE_C_FLAGS) -I safe-c/types -iquote src/core \$(subst -I ,-isystem ,\$(CORE_INCS)) \\\n$1}' objs-$V/Makefile
-  perl -0pi -e 's{\$\(CC\) -c \$\(CFLAGS\) \$\(CORE_INCS\) \$\(MAIL_INCS\) \\\n(\t\t-o objs-safe/src/mail/ngx_mail_auth_http_module\.o)}{\$(CC) -c \$(CFLAGS) -fsafe-c \$(SAFE_C_FLAGS) -I safe-c/types -iquote src/core \$(subst -I ,-isystem ,\$(CORE_INCS) \$(MAIL_INCS)) \\\n$1}' objs-$V/Makefile
-  perl -0pi -e 's{\$\(CC\) -c \$\(CFLAGS\) \$\(CORE_INCS\) \$\(HTTP_INCS\) \\\n(\t\t-o objs-safe/src/http/ngx_http_variables\.o)}{\$(CC) -c \$(CFLAGS) -fsafe-c \$(SAFE_C_FLAGS) -I safe-c/types -iquote src/core \$(subst -I ,-isystem ,\$(CORE_INCS) \$(HTTP_INCS)) \\\n$1}' objs-$V/Makefile
-  perl -0pi -e 's{\$\(CC\) -c \$\(CFLAGS\) \$\(CORE_INCS\) \$\(HTTP_INCS\) \\\n(\t\t-o objs-safe/src/http/ngx_http_request\.o)}{\$(CC) -c \$(CFLAGS) -fsafe-c \$(SAFE_C_FLAGS) -I safe-c/types -iquote src/core \$(subst -I ,-isystem ,\$(CORE_INCS) \$(HTTP_INCS)) \\\n$1}' objs-$V/Makefile
-  [ $(grep -c -- '-fsafe-c' objs-$V/Makefile) = 6 ] || { echo "rule rewrite failed"; exit 1; }
+  n=0
+  for e in $SAFE_FILES; do
+    f=${e%%:*}; k=${e##*:}; n=$((n+1))
+    F=$f K=$k perl -0pi -e 'my ($f,$k)=($ENV{F},$ENV{K}); my $i = $k eq "CORE" ? q{$(CORE_INCS)} : qq{\$(CORE_INCS) \$(${k}_INCS)};
+      my $qi = quotemeta($i); my $qf = quotemeta("objs-safe/$f.o");
+      s{\$\(CC\) -c \$\(CFLAGS\) $qi \\\n(\t\t-o $qf)}{\$(CC) -c \$(CFLAGS) -fsafe-c \$(SAFE_C_FLAGS) -I safe-c/types -iquote src/core \$(subst -I ,-isystem ,$i) \\\n$1}' objs-$V/Makefile
+  done
+  [ $(grep -c -- '-fsafe-c' objs-$V/Makefile) = $n ] || { echo "rule rewrite failed"; exit 1; }
 fi
 # make does not know the Safe C files read the types files and the shared headers; rebuild
 # them when one of those is newer (a stale object kept an old types file's checks).
-for o in src/core/ngx_file src/core/ngx_safe_log src/http/ngx_http_variables src/http/ngx_http_request \
-         src/http/modules/ngx_http_mp4_module src/mail/ngx_mail_auth_http_module; do
-  o=objs-$V/$o.o
+for e in $SAFE_FILES; do
+  o=objs-$V/${e%%:*}.o
   if [ -f "$o" ] && [ -n "$(find safe-c/types src/core/ngx_safe_c.h src/core/ngx_safe_types.h \
-       src/core/ngx_safe_log.h src/http/ngx_http_variables_tables.h \
-       src/http/ngx_http_request_tables.h -newer "$o")" ]; then
+       src/core/ngx_safe_log.h src/mail/ngx_mail_safe.h -newer "$o" 2>/dev/null)" ]; then
     rm -f "$o"
   fi
 done

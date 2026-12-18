@@ -51,7 +51,11 @@ typedef enum {
     NGX_SAFE_ARG_OFF,       /* %O   off_t */
     NGX_SAFE_ARG_TIME,      /* %T   time_t */
     NGX_SAFE_ARG_MSEC,      /* %M   ngx_msec_t */
-    NGX_SAFE_ARG_PID        /* %P   ngx_pid_t */
+    NGX_SAFE_ARG_PID,       /* %P   ngx_pid_t */
+    NGX_SAFE_ARG_ATOMIC,    /* %A   ngx_atomic_int_t */
+    NGX_SAFE_ARG_UATOMIC,   /* %uA  ngx_atomic_uint_t */
+    NGX_SAFE_ARG_LONG,      /* %l   long */
+    NGX_SAFE_ARG_ULONG      /* %ul  unsigned long */
 } ngx_safe_arg_kind_e;
 
 
@@ -138,6 +142,10 @@ ngx_safe_arg_static_(const char *__single _Static s)
 #define NGX_SAFE_TIME(v)    NGX_SAFE_ARG_I_(NGX_SAFE_ARG_TIME, time_t, v)
 #define NGX_SAFE_MSEC(v)    NGX_SAFE_ARG_U_(NGX_SAFE_ARG_MSEC, ngx_msec_t, v)
 #define NGX_SAFE_PID(v)     NGX_SAFE_ARG_I_(NGX_SAFE_ARG_PID, ngx_pid_t, v)
+#define NGX_SAFE_ATOMIC(v)  NGX_SAFE_ARG_I_(NGX_SAFE_ARG_ATOMIC, ngx_atomic_int_t, v)
+#define NGX_SAFE_LONG(v)    NGX_SAFE_ARG_I_(NGX_SAFE_ARG_LONG, long, v)
+#define NGX_SAFE_ULONG(v)   NGX_SAFE_ARG_U_(NGX_SAFE_ARG_ULONG, unsigned long, v)
+#define NGX_SAFE_UATOMIC(v) NGX_SAFE_ARG_U_(NGX_SAFE_ARG_UATOMIC, ngx_atomic_uint_t, v)
 
 
 

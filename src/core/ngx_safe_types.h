@@ -665,6 +665,16 @@ ngx_safe_connection_recv(ngx_connection_t *c, u_char *__counted_by(size) buf,
 }
 
 
+/* c->send, a function pointer field: the call is checked to pass buf with
+   the size bytes it may write from */
+__unsafe static inline ssize_t
+ngx_safe_connection_send(ngx_connection_t *c, u_char *__counted_by(size) buf,
+    size_t size)
+{
+    return c->send(c, buf, size);
+}
+
+
 /* ngx_connection_error takes a char *; text is a string literal it only reads */
 __unsafe static inline ngx_int_t
 ngx_safe_connection_error(ngx_connection_t *c, ngx_err_t err,

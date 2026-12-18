@@ -143,6 +143,12 @@ void *_Nullable _In_pool ngx_pnalloc(ngx_pool_t *pool, size_t size) __attribute_
 void *_Nullable _In_pool _Zeroed ngx_pcalloc(ngx_pool_t *pool, size_t size) __attribute__((malloc, alloc_size(2)));
 /* ngx_alloc is malloc with a log message on failure; ngx_free is free */
 void *_Owned _Nullable ngx_alloc(size_t size, ngx_log_t *log) __attribute__((malloc, alloc_size(1)));
+/* a pool owns its blocks; destroying it frees them all */
+ngx_pool_t *_Owned _Nullable ngx_create_pool(size_t size, ngx_log_t *log);
+void ngx_destroy_pool(ngx_pool_t *_Owned pool);
+/* writes at most len bytes of sa's text to text */
+size_t ngx_sock_ntop(struct sockaddr *sa, socklen_t socklen, u_char *__counted_by(len) text,
+    size_t len, ngx_uint_t port);
 /* writes at most max bytes to buf */
 u_char *ngx_snprintf(u_char *__counted_by(max) buf, size_t max, const char *fmt, ...);
 ngx_int_t ngx_atoi(u_char *__counted_by(n) line, size_t n);
