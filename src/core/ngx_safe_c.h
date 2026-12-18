@@ -4,8 +4,8 @@
  * this header adds nothing.
  */
 
-#ifndef _NGX_HTTP_MP4_SAFE_C_H_INCLUDED_
-#define _NGX_HTTP_MP4_SAFE_C_H_INCLUDED_
+#ifndef _NGX_SAFE_C_H_INCLUDED_
+#define _NGX_SAFE_C_H_INCLUDED_
 
 #ifndef __SAFE_C__
 
@@ -61,4 +61,4 @@
 
 #endif
 
-#endif /* _NGX_HTTP_MP4_SAFE_C_H_INCLUDED_ */
+#endif /* _NGX_SAFE_C_H_INCLUDED_ */
