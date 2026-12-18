@@ -7,6 +7,9 @@
 #include <ngx_config.h>
 #include <ngx_core.h>
 #include <ngx_http.h>
+#include <ngx_safe_c.h>
+#include "ngx_safe_types.h"
+#include "ngx_safe_log.h"
 
 
 #define NGX_HTTP_MP4_TRAK_ATOM     0
@@ -146,12 +149,12 @@ typedef struct {
 
 
 typedef struct {
-    ngx_file_t            file;
+    ngx_file_t           *_In_pool file;
 
-    u_char               *buffer;
-    u_char               *buffer_start;
-    u_char               *buffer_pos;
-    u_char               *buffer_end;
+    u_char               *_Nullable __bidi_indexable _In_pool buffer;
+    u_char               *_Nullable __bidi_indexable _In_pool buffer_start;
+    u_char               *_Nullable __bidi_indexable _In_pool buffer_pos;
+    u_char               *_Nullable __bidi_indexable _In_pool buffer_end;
     size_t                buffer_size;
 
     off_t                 offset;
@@ -160,14 +163,14 @@ typedef struct {
     ngx_uint_t            start;
     ngx_uint_t            length;
     uint32_t              timescale;
-    ngx_http_request_t   *request;
+    ngx_http_request_t   *_In_pool request;
     ngx_array_t           trak;
     ngx_http_mp4_trak_t   traks[2];
 
     size_t                ftyp_size;
     size_t                moov_size;
 
-    ngx_chain_t          *out;
+    ngx_chain_t          *_In_pool out;
     ngx_chain_t           ftyp_atom;
     ngx_chain_t           moov_atom;
     ngx_chain_t           mvhd_atom;
@@ -186,14 +189,29 @@ typedef struct {
 
 
 typedef struct {
-    char                 *name;
-    ngx_int_t           (*handler)(ngx_http_mp4_file_t *mp4,
+    const char           *_Static _Nullable name;
+    ngx_int_t           (*_Nullable handler)(ngx_http_mp4_file_t *mp4,
                                    uint64_t atom_data_size);
 } ngx_http_mp4_atom_handler_t;
 
 
-#define ngx_mp4_atom_header(mp4)   (mp4->buffer_pos - 8)
-#define ngx_mp4_atom_data(mp4)     mp4->buffer_pos
+/*
+ * Safe C: buffer_pos is null until the first ngx_http_mp4_read(), and every
+ * atom handler runs after one. A null here would also fail the bounds check.
+ */
+static ngx_inline u_char *__bidi_indexable _In_pool_of(mp4)
+ngx_http_mp4_buffer_pos(const ngx_http_mp4_file_t *mp4)
+{
+    if (mp4->buffer_pos == NULL) {
+        __builtin_trap();
+    }
+
+    return mp4->buffer_pos;
+}
+
+
+#define ngx_mp4_atom_header(mp4)   (ngx_http_mp4_buffer_pos(mp4) - 8)
+#define ngx_mp4_atom_data(mp4)     ngx_http_mp4_buffer_pos(mp4)
 #define ngx_mp4_atom_data_size(t)  (uint64_t) (sizeof(t) - 8)
 
 
@@ -256,15 +274,28 @@ typedef struct {
     ((u_char *) (p))[7] = (u_char)             (n)
 
 #define ngx_mp4_last_trak(mp4)                                                \
-    &((ngx_http_mp4_trak_t *) mp4->trak.elts)[mp4->trak.nelts - 1]
+    ngx_http_mp4_traks_at(&mp4->trak, mp4->trak.nelts - 1)
+
+/*
+ * Safe C: appends link cl after link last, where nginx keeps a pointer to the
+ * last next field (a pointer to a pointer field has no ownership rule)
+ */
+#define ngx_http_mp4_append(last, cl)                                         \
+    last->next = cl;                                                          \
+    last = cl
 
 
 static ngx_int_t ngx_http_mp4_handler(ngx_http_request_t *r);
-static ngx_int_t ngx_http_mp4_atofp(u_char *line, size_t n, size_t point);
+static ngx_int_t ngx_http_mp4_send(ngx_http_request_t *r,
+    ngx_http_core_loc_conf_t *clcf, ngx_open_file_info_t *of,
+    const ngx_str_t *path, ngx_log_t *log, ngx_http_mp4_file_t *_Nullable mp4);
+static ngx_int_t ngx_http_mp4_send_file(ngx_http_request_t *r,
+    const ngx_open_file_info_t *of, const ngx_str_t *path, ngx_log_t *log);
+static ngx_int_t ngx_http_mp4_atofp(u_char *__counted_by(n) line, size_t n, size_t point);
 
 static ngx_int_t ngx_http_mp4_process(ngx_http_mp4_file_t *mp4);
 static ngx_int_t ngx_http_mp4_read_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_atom_handler_t *atom, uint64_t atom_data_size);
+    const ngx_http_mp4_atom_handler_t *__bidi_indexable atom, uint64_t atom_data_size);
 static ngx_int_t ngx_http_mp4_read(ngx_http_mp4_file_t *mp4, size_t size);
 static ngx_int_t ngx_http_mp4_read_ftyp_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
@@ -278,26 +309,26 @@ static ngx_int_t ngx_http_mp4_read_mvhd_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
 static ngx_int_t ngx_http_mp4_read_trak_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static void ngx_http_mp4_update_trak_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
+static void ngx_http_mp4_update_trak_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
 static ngx_int_t ngx_http_mp4_read_cmov_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
 static ngx_int_t ngx_http_mp4_read_tkhd_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
 static ngx_int_t ngx_http_mp4_read_mdia_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static void ngx_http_mp4_update_mdia_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
+static void ngx_http_mp4_update_mdia_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
 static ngx_int_t ngx_http_mp4_read_mdhd_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static void ngx_http_mp4_update_mdhd_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
+static void ngx_http_mp4_update_mdhd_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
 static ngx_int_t ngx_http_mp4_read_hdlr_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
 static ngx_int_t ngx_http_mp4_read_minf_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static void ngx_http_mp4_update_minf_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
+static void ngx_http_mp4_update_minf_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
 static ngx_int_t ngx_http_mp4_read_dinf_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
 static ngx_int_t ngx_http_mp4_read_vmhd_atom(ngx_http_mp4_file_t *mp4,
@@ -306,153 +337,473 @@ static ngx_int_t ngx_http_mp4_read_smhd_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
 static ngx_int_t ngx_http_mp4_read_stbl_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static void ngx_http_mp4_update_edts_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
-static void ngx_http_mp4_update_stbl_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
+static void ngx_http_mp4_update_edts_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
+static void ngx_http_mp4_update_stbl_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
 static ngx_int_t ngx_http_mp4_read_stsd_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
 static ngx_int_t ngx_http_mp4_read_stts_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static ngx_int_t ngx_http_mp4_update_stts_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
-static ngx_int_t ngx_http_mp4_crop_stts_data(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, ngx_uint_t start);
-static ngx_int_t ngx_http_mp4_seek_key_frame(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, uint32_t start_sample, uint32_t *key_prefix);
+static ngx_int_t ngx_http_mp4_update_stts_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
+static ngx_int_t ngx_http_mp4_crop_stts_data(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, ngx_uint_t start);
+static ngx_int_t ngx_http_mp4_seek_key_frame(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, uint32_t start_sample,
+    uint32_t *key_prefix);
 static ngx_int_t ngx_http_mp4_read_stss_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static ngx_int_t ngx_http_mp4_update_stss_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
-static void ngx_http_mp4_crop_stss_data(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, ngx_uint_t start);
+static ngx_int_t ngx_http_mp4_update_stss_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
+static void ngx_http_mp4_crop_stss_data(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, ngx_uint_t start);
 static ngx_int_t ngx_http_mp4_read_ctts_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static void ngx_http_mp4_update_ctts_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
-static void ngx_http_mp4_crop_ctts_data(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, ngx_uint_t start);
+static void ngx_http_mp4_update_ctts_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
+static void ngx_http_mp4_crop_ctts_data(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, ngx_uint_t start);
 static ngx_int_t ngx_http_mp4_read_stsc_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static ngx_int_t ngx_http_mp4_update_stsc_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
-static ngx_int_t ngx_http_mp4_crop_stsc_data(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, ngx_uint_t start);
+static ngx_int_t ngx_http_mp4_update_stsc_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
+static ngx_int_t ngx_http_mp4_crop_stsc_data(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, ngx_uint_t start);
 static ngx_int_t ngx_http_mp4_read_stsz_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static ngx_int_t ngx_http_mp4_update_stsz_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
+static ngx_int_t ngx_http_mp4_update_stsz_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
 static ngx_int_t ngx_http_mp4_read_stco_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static ngx_int_t ngx_http_mp4_update_stco_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
-static void ngx_http_mp4_adjust_stco_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, int32_t adjustment);
+static ngx_int_t ngx_http_mp4_update_stco_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
+static void ngx_http_mp4_adjust_stco_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, int32_t adjustment);
 static ngx_int_t ngx_http_mp4_read_co64_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static ngx_int_t ngx_http_mp4_update_co64_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
-static void ngx_http_mp4_adjust_co64_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, off_t adjustment);
+static ngx_int_t ngx_http_mp4_update_co64_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
+static void ngx_http_mp4_adjust_co64_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, off_t adjustment);
 
-static char *ngx_http_mp4(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
-static void *ngx_http_mp4_create_conf(ngx_conf_t *cf);
-static char *ngx_http_mp4_merge_conf(ngx_conf_t *cf, void *parent, void *child);
-
-
-static ngx_command_t  ngx_http_mp4_commands[] = {
-
-    { ngx_string("mp4"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_NOARGS,
-      ngx_http_mp4,
-      0,
-      0,
-      NULL },
-
-    { ngx_string("mp4_buffer_size"),
-      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
-      ngx_conf_set_size_slot,
-      NGX_HTTP_LOC_CONF_OFFSET,
-      offsetof(ngx_http_mp4_conf_t, buffer_size),
-      &ngx_conf_size_nonzero_post },
-
-    { ngx_string("mp4_max_buffer_size"),
-      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
-      ngx_conf_set_size_slot,
-      NGX_HTTP_LOC_CONF_OFFSET,
-      offsetof(ngx_http_mp4_conf_t, max_buffer_size),
-      &ngx_conf_size_nonzero_post },
-
-    { ngx_string("mp4_start_key_frame"),
-      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
-      ngx_conf_set_flag_slot,
-      NGX_HTTP_LOC_CONF_OFFSET,
-      offsetof(ngx_http_mp4_conf_t, start_key_frame),
-      NULL },
-
-      ngx_null_command
-};
+static char *_Nullable ngx_http_mp4(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+static void *_Nullable ngx_http_mp4_create_conf(ngx_conf_t *cf);
+static char *_Nullable ngx_http_mp4_merge_conf(ngx_conf_t *cf, void *parent, void *child);
 
 
-static ngx_http_module_t  ngx_http_mp4_module_ctx = {
-    NULL,                          /* preconfiguration */
-    NULL,                          /* postconfiguration */
-
-    NULL,                          /* create main configuration */
-    NULL,                          /* init main configuration */
-
-    NULL,                          /* create server configuration */
-    NULL,                          /* merge server configuration */
-
-    ngx_http_mp4_create_conf,      /* create location configuration */
-    ngx_http_mp4_merge_conf        /* merge location configuration */
-};
+#include "ngx_http_mp4_module_tables.h"
 
 
-ngx_module_t  ngx_http_mp4_module = {
-    NGX_MODULE_V1,
-    &ngx_http_mp4_module_ctx,      /* module context */
-    ngx_http_mp4_commands,         /* module directives */
-    NGX_HTTP_MODULE,               /* module type */
-    NULL,                          /* init master */
-    NULL,                          /* init module */
-    NULL,                          /* init process */
-    NULL,                          /* init thread */
-    NULL,                          /* exit thread */
-    NULL,                          /* exit process */
-    NULL,                          /* exit master */
-    NGX_MODULE_V1_PADDING
-};
+/*
+ * Safe C: nginx hands the module its configuration and its traks array
+ * as void * or as pointers without a length; the typed forms in
+ * ngx_safe_types.h convert them. What is left for this file is in the small
+ * __unsafe functions below, each with the reason.
+ */
+
+NGX_HTTP_CONF_OF(ngx_http_mp4_core_loc_conf, ngx_http_core_loc_conf_t,
+                 ngx_http_core, loc)
+NGX_HTTP_CONF_OF(ngx_http_mp4_loc_conf, ngx_http_mp4_conf_t,
+                 ngx_http_mp4, loc)
+
+/* mp4->trak is an array of ngx_http_mp4_trak_t */
+NGX_ARRAY_OF(ngx_http_mp4_traks, ngx_http_mp4_trak_t)
 
 
-static ngx_http_mp4_atom_handler_t  ngx_http_mp4_atoms[] = {
+
+/*
+ * the location's open file cache (null when off) lives as long as the
+ * configuration, longer than any request
+ */
+#ifdef __SAFE_C__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-unsafe"
+#endif
+__unsafe static ngx_open_file_cache_t *_Nullable
+ngx_http_mp4_open_file_cache(ngx_http_core_loc_conf_t *clcf)
+{
+    return clcf->open_file_cache;
+}
+#ifdef __SAFE_C__
+#pragma clang diagnostic pop
+#endif
+
+
+/*
+ * The file the module reads and sends, a block of pool. __unsafe because
+ * name.data and log point at memory this block does not own (the path is in
+ * r->pool, the log is the connection's), and ngx_file_t declares them as
+ * plain pointers.
+ */
+#ifdef __SAFE_C__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-unsafe"
+#endif
+__unsafe static ngx_file_t *_Nullable _In_pool_of(pool)
+ngx_http_mp4_file_open(ngx_pool_t *pool, ngx_fd_t fd, const ngx_str_t *name,
+    ngx_log_t *log, ngx_uint_t directio)
+{
+    ngx_file_t  *file;
+
+    file = ngx_pcalloc(pool, sizeof(ngx_file_t));
+    if (file == NULL) {
+        return NULL;
+    }
+
+    file->fd = fd;
+    file->name = *name;
+    file->log = log;
+    file->directio = directio;
+
+    return file;
+}
+
+
+/* ngx_directio_on is fcntl() here, which is variadic */
+__unsafe static ngx_int_t
+ngx_http_mp4_directio_on(ngx_fd_t fd)
+{
+    return ngx_directio_on(fd);
+}
+#ifdef __SAFE_C__
+#pragma clang diagnostic pop
+#endif
+
+
+
+
+/* mp4 and its buffer are pool memory; the caller does not use them after */
+__unsafe static void
+ngx_http_mp4_free(ngx_http_request_t *r, ngx_http_mp4_file_t *mp4)
+{
+    if (mp4->buffer) {
+        ngx_pfree(r->pool, mp4->buffer);
+    }
+
+    ngx_pfree(r->pool, mp4);
+}
+
+
+/*
+ * The messages, by ngx_safe_log.h: most pass a message id, which picks a
+ * format from a table, and the tags say what each argument is.
+ */
+
+/* formats with one %s: the file name */
+typedef enum {
+    NGX_HTTP_MP4_MSG_NO_TRAK,
+    NGX_HTTP_MP4_MSG_NO_MDAT,
+    NGX_HTTP_MP4_MSG_NO_DATA_IN_RANGE,
+    NGX_HTTP_MP4_MSG_START_TIME_OUT_MDAT,
+    NGX_HTTP_MP4_MSG_FILE_TRUNCATED,
+    NGX_HTTP_MP4_MSG_ATOM_TRUNCATED,
+    NGX_HTTP_MP4_MSG_DUPLICATE_FTYP,
+    NGX_HTTP_MP4_MSG_DUPLICATE_MOOV,
+    NGX_HTTP_MP4_MSG_DUPLICATE_MDAT,
+    NGX_HTTP_MP4_MSG_DUPLICATE_MVHD,
+    NGX_HTTP_MP4_MSG_MVHD_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_START_TIME_EXCEEDS_FILE_DURATION,
+    NGX_HTTP_MP4_MSG_COMPRESSED_MOOV_ATOM_NOT_SUPPORTED,
+    NGX_HTTP_MP4_MSG_TKHD_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_DUPLICATE_TKHD,
+    NGX_HTTP_MP4_MSG_DUPLICATE_MDIA,
+    NGX_HTTP_MP4_MSG_MDHD_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_DUPLICATE_MDHD,
+    NGX_HTTP_MP4_MSG_DUPLICATE_HDLR,
+    NGX_HTTP_MP4_MSG_DUPLICATE_MINF,
+    NGX_HTTP_MP4_MSG_DUPLICATE_VMHD_SMHD,
+    NGX_HTTP_MP4_MSG_DUPLICATE_DINF,
+    NGX_HTTP_MP4_MSG_DUPLICATE_STBL,
+    NGX_HTTP_MP4_MSG_STSD_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_DUPLICATE_STSD,
+    NGX_HTTP_MP4_MSG_STTS_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_DUPLICATE_STTS,
+    NGX_HTTP_MP4_MSG_NO_STTS,
+    NGX_HTTP_MP4_MSG_START_TIME_OUT_STTS_SAMPLES,
+    NGX_HTTP_MP4_MSG_ZERO_SYNC_SAMPLE,
+    NGX_HTTP_MP4_MSG_STSS_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_DUPLICATE_STSS,
+    NGX_HTTP_MP4_MSG_CTTS_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_DUPLICATE_CTTS,
+    NGX_HTTP_MP4_MSG_STSC_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_DUPLICATE_STSC,
+    NGX_HTTP_MP4_MSG_NO_STSC,
+    NGX_HTTP_MP4_MSG_ZERO_NUMBER_OF_ENTRIES_STSC,
+    NGX_HTTP_MP4_MSG_UNORDERED_STSC_CHUNKS,
+    NGX_HTTP_MP4_MSG_ZERO_NUMBER_OF_SAMPLES,
+    NGX_HTTP_MP4_MSG_ZERO_CHUNK,
+    NGX_HTTP_MP4_MSG_STSZ_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_DUPLICATE_STSZ,
+    NGX_HTTP_MP4_MSG_START_TIME_OUT_STSZ_SAMPLES,
+    NGX_HTTP_MP4_MSG_TOO_LARGE_START_SAMPLES_SIZE,
+    NGX_HTTP_MP4_MSG_END_TIME_OUT_STSZ_SAMPLES,
+    NGX_HTTP_MP4_MSG_TOO_LARGE_END_SAMPLES_SIZE,
+    NGX_HTTP_MP4_MSG_STCO_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_DUPLICATE_STCO_CO64,
+    NGX_HTTP_MP4_MSG_NO_STCO,
+    NGX_HTTP_MP4_MSG_START_TIME_OUT_STCO_CHUNKS,
+    NGX_HTTP_MP4_MSG_TOO_LARGE_CHUNK_OFFSET,
+    NGX_HTTP_MP4_MSG_END_TIME_OUT_STCO_CHUNKS,
+    NGX_HTTP_MP4_MSG_CO64_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_NO_CO64,
+    NGX_HTTP_MP4_MSG_START_TIME_OUT_CO64_CHUNKS,
+    NGX_HTTP_MP4_MSG_END_TIME_OUT_CO64_CHUNKS,
+    NGX_HTTP_MP4_NMSG
+} ngx_http_mp4_msg_e;
+
+
+/* formats with %s then %uL: the file name and a size */
+typedef enum {
+    NGX_HTTP_MP4_MSG_ATOM_TOO_SMALL,
+    NGX_HTTP_MP4_MSG_ATOM_TOO_LARGE,
+    NGX_HTTP_MP4_MSG_FTYP_ATOM_TOO_LARGE,
+    NGX_HTTP_MP4_MSG_MOOV_ATOM_TOO_LARGE,
+    NGX_HTTP_MP4_NSIZE_MSG
+} ngx_http_mp4_size_msg_e;
+
+
+
+static void
+ngx_http_mp4_log_name(const ngx_http_mp4_file_t *mp4, ngx_http_mp4_msg_e msg)
+{
+    static const char *__null_terminated const  fmt[NGX_HTTP_MP4_NMSG] = {
+        [NGX_HTTP_MP4_MSG_NO_TRAK] =
+            "no mp4 trak atoms were found in \"%s\"",
+        [NGX_HTTP_MP4_MSG_NO_MDAT] =
+            "no mp4 mdat atom was found in \"%s\"",
+        [NGX_HTTP_MP4_MSG_NO_DATA_IN_RANGE] =
+            "no data between start time and end time in \"%s\"",
+        [NGX_HTTP_MP4_MSG_START_TIME_OUT_MDAT] =
+            "start time is out mp4 mdat atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_FILE_TRUNCATED] =
+            "\"%s\" mp4 file truncated",
+        [NGX_HTTP_MP4_MSG_ATOM_TRUNCATED] =
+            "\"%s\" mp4 atom is truncated",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_FTYP] =
+            "duplicate mp4 ftyp atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_MOOV] =
+            "duplicate mp4 moov atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_MDAT] =
+            "duplicate mp4 mdat atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_MVHD] =
+            "duplicate mp4 mvhd atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_MVHD_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 mvhd atom too small",
+        [NGX_HTTP_MP4_MSG_START_TIME_EXCEEDS_FILE_DURATION] =
+            "\"%s\" mp4 start time exceeds file duration",
+        [NGX_HTTP_MP4_MSG_COMPRESSED_MOOV_ATOM_NOT_SUPPORTED] =
+            "\"%s\" mp4 compressed moov atom (cmov) is not supported",
+        [NGX_HTTP_MP4_MSG_TKHD_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 tkhd atom too small",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_TKHD] =
+            "duplicate mp4 tkhd atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_MDIA] =
+            "duplicate mp4 mdia atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_MDHD_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 mdhd atom too small",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_MDHD] =
+            "duplicate mp4 mdhd atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_HDLR] =
+            "duplicate mp4 hdlr atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_MINF] =
+            "duplicate mp4 minf atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_VMHD_SMHD] =
+            "duplicate mp4 vmhd/smhd atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_DINF] =
+            "duplicate mp4 dinf atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_STBL] =
+            "duplicate mp4 stbl atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_STSD_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 stsd atom too small",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_STSD] =
+            "duplicate mp4 stsd atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_STTS_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 stts atom too small",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_STTS] =
+            "duplicate mp4 stts atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_NO_STTS] =
+            "no mp4 stts atoms were found in \"%s\"",
+        [NGX_HTTP_MP4_MSG_START_TIME_OUT_STTS_SAMPLES] =
+            "start time is out mp4 stts samples in \"%s\"",
+        [NGX_HTTP_MP4_MSG_ZERO_SYNC_SAMPLE] =
+            "zero sync sample in \"%s\"",
+        [NGX_HTTP_MP4_MSG_STSS_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 stss atom too small",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_STSS] =
+            "duplicate mp4 stss atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_CTTS_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 ctts atom too small",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_CTTS] =
+            "duplicate mp4 ctts atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_STSC_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 stsc atom too small",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_STSC] =
+            "duplicate mp4 stsc atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_NO_STSC] =
+            "no mp4 stsc atoms were found in \"%s\"",
+        [NGX_HTTP_MP4_MSG_ZERO_NUMBER_OF_ENTRIES_STSC] =
+            "zero number of entries in stsc atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_UNORDERED_STSC_CHUNKS] =
+            "unordered mp4 stsc chunks in \"%s\"",
+        [NGX_HTTP_MP4_MSG_ZERO_NUMBER_OF_SAMPLES] =
+            "zero number of samples in \"%s\"",
+        [NGX_HTTP_MP4_MSG_ZERO_CHUNK] =
+            "zero chunk in \"%s\"",
+        [NGX_HTTP_MP4_MSG_STSZ_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 stsz atom too small",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_STSZ] =
+            "duplicate mp4 stsz atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_START_TIME_OUT_STSZ_SAMPLES] =
+            "start time is out mp4 stsz samples in \"%s\"",
+        [NGX_HTTP_MP4_MSG_TOO_LARGE_START_SAMPLES_SIZE] =
+            "too large mp4 start samples size in \"%s\"",
+        [NGX_HTTP_MP4_MSG_END_TIME_OUT_STSZ_SAMPLES] =
+            "end time is out mp4 stsz samples in \"%s\"",
+        [NGX_HTTP_MP4_MSG_TOO_LARGE_END_SAMPLES_SIZE] =
+            "too large mp4 end samples size in \"%s\"",
+        [NGX_HTTP_MP4_MSG_STCO_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 stco atom too small",
+        [NGX_HTTP_MP4_MSG_DUPLICATE_STCO_CO64] =
+            "duplicate mp4 stco/co64 atom in \"%s\"",
+        [NGX_HTTP_MP4_MSG_NO_STCO] =
+            "no mp4 stco atoms were found in \"%s\"",
+        [NGX_HTTP_MP4_MSG_START_TIME_OUT_STCO_CHUNKS] =
+            "start time is out mp4 stco chunks in \"%s\"",
+        [NGX_HTTP_MP4_MSG_TOO_LARGE_CHUNK_OFFSET] =
+            "too large chunk offset in \"%s\"",
+        [NGX_HTTP_MP4_MSG_END_TIME_OUT_STCO_CHUNKS] =
+            "end time is out mp4 stco chunks in \"%s\"",
+        [NGX_HTTP_MP4_MSG_CO64_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 co64 atom too small",
+        [NGX_HTTP_MP4_MSG_NO_CO64] =
+            "no mp4 co64 atoms were found in \"%s\"",
+        [NGX_HTTP_MP4_MSG_START_TIME_OUT_CO64_CHUNKS] =
+            "start time is out mp4 co64 chunks in \"%s\"",
+        [NGX_HTTP_MP4_MSG_END_TIME_OUT_CO64_CHUNKS] =
+            "end time is out mp4 co64 chunks in \"%s\"",
+    };
+
+    /* msg is an enum, but C lets any int through */
+    if ((ngx_uint_t) msg >= NGX_HTTP_MP4_NMSG || fmt[msg] == NULL) {
+        return;
+    }
+
+    NGX_SAFE_LOG_TABLE(NGX_LOG_ERR, mp4->file->log, 0, fmt[msg],
+                       NGX_SAFE_CSTR(ngx_safe_cstr(mp4->file->name.data)));
+}
+
+
+static void
+ngx_http_mp4_log_name_size(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_size_msg_e msg, uint64_t size)
+{
+    static const char *__null_terminated const  fmt[NGX_HTTP_MP4_NSIZE_MSG] = {
+        [NGX_HTTP_MP4_MSG_ATOM_TOO_SMALL] =
+            "\"%s\" mp4 atom is too small:%uL",
+        [NGX_HTTP_MP4_MSG_ATOM_TOO_LARGE] =
+            "\"%s\" mp4 atom too large:%uL",
+        [NGX_HTTP_MP4_MSG_FTYP_ATOM_TOO_LARGE] =
+            "\"%s\" mp4 ftyp atom is too large:%uL",
+        [NGX_HTTP_MP4_MSG_MOOV_ATOM_TOO_LARGE] =
+            ("\"%s\" mp4 moov atom is too large:%uL, "
+             "you may want to increase mp4_max_buffer_size"),
+    };
+
+    if ((ngx_uint_t) msg >= NGX_HTTP_MP4_NSIZE_MSG || fmt[msg] == NULL) {
+        return;
+    }
+
+    NGX_SAFE_LOG_TABLE(NGX_LOG_ERR, mp4->file->log, 0, fmt[msg],
+                       NGX_SAFE_CSTR(ngx_safe_cstr(mp4->file->name.data)),
+                       NGX_SAFE_UINT64(size));
+}
+
+
+static void
+ngx_http_mp4_log_stsc_time(const ngx_http_mp4_file_t *mp4, ngx_uint_t start)
+{
+    NGX_SAFE_LOG(NGX_LOG_ERR, mp4->file->log, 0,
+                 "%s time is out mp4 stsc chunks in \"%s\"",
+                 NGX_SAFE_CSTR(start ? "start" : "end"),
+                 NGX_SAFE_CSTR(ngx_safe_cstr(mp4->file->name.data)));
+}
+
+
+static void
+ngx_http_mp4_log_short_read(const ngx_http_mp4_file_t *mp4, ssize_t n)
+{
+    NGX_SAFE_LOG(NGX_LOG_CRIT, mp4->file->log, 0,
+                 ngx_read_file_n " read only %z of %z from \"%s\"",
+                 NGX_SAFE_SSIZE(n), NGX_SAFE_SSIZE(mp4->buffer_size),
+                 NGX_SAFE_CSTR(ngx_safe_cstr(mp4->file->name.data)));
+}
+
+
+/* of->failed names the call that failed */
+static void
+ngx_http_mp4_log_open_failed(ngx_log_t *log, ngx_uint_t level,
+    const ngx_open_file_info_t *of, const ngx_str_t *path)
+{
+    NGX_SAFE_LOG(level, log, of->err, "%s \"%s\" failed",
+                 NGX_SAFE_CSTR(ngx_safe_open_file_failed(of)),
+                 NGX_SAFE_CSTR(ngx_safe_cstr(path->data)));
+}
+
+
+static void
+ngx_http_mp4_log_directio_failed(ngx_log_t *log, ngx_err_t err,
+    const ngx_str_t *path)
+{
+    NGX_SAFE_LOG(NGX_LOG_ALERT, log, err, ngx_directio_on_n " \"%s\" failed",
+                 NGX_SAFE_CSTR(ngx_safe_cstr(path->data)));
+}
+
+
+
+/* mp4->trak is an ngx_array_t of ngx_http_mp4_trak_t, first stored in mp4->traks */
+static void
+ngx_http_mp4_trak_init(ngx_http_mp4_file_t *mp4)
+{
+    __unsafe {
+        mp4->trak.elts = &mp4->traks;
+    }
+
+    mp4->trak.size = sizeof(ngx_http_mp4_trak_t);
+    mp4->trak.nalloc = 2;
+    mp4->trak.pool = mp4->request->pool;
+}
+
+
+
+static const ngx_http_mp4_atom_handler_t  ngx_http_mp4_atoms[] = {
     { "ftyp", ngx_http_mp4_read_ftyp_atom },
     { "moov", ngx_http_mp4_read_moov_atom },
     { "mdat", ngx_http_mp4_read_mdat_atom },
     { NULL, NULL }
 };
 
-static ngx_http_mp4_atom_handler_t  ngx_http_mp4_moov_atoms[] = {
+static const ngx_http_mp4_atom_handler_t  ngx_http_mp4_moov_atoms[] = {
     { "mvhd", ngx_http_mp4_read_mvhd_atom },
     { "trak", ngx_http_mp4_read_trak_atom },
     { "cmov", ngx_http_mp4_read_cmov_atom },
     { NULL, NULL }
 };
 
-static ngx_http_mp4_atom_handler_t  ngx_http_mp4_trak_atoms[] = {
+static const ngx_http_mp4_atom_handler_t  ngx_http_mp4_trak_atoms[] = {
     { "tkhd", ngx_http_mp4_read_tkhd_atom },
     { "mdia", ngx_http_mp4_read_mdia_atom },
     { NULL, NULL }
 };
 
-static ngx_http_mp4_atom_handler_t  ngx_http_mp4_mdia_atoms[] = {
+static const ngx_http_mp4_atom_handler_t  ngx_http_mp4_mdia_atoms[] = {
     { "mdhd", ngx_http_mp4_read_mdhd_atom },
     { "hdlr", ngx_http_mp4_read_hdlr_atom },
     { "minf", ngx_http_mp4_read_minf_atom },
     { NULL, NULL }
 };
 
-static ngx_http_mp4_atom_handler_t  ngx_http_mp4_minf_atoms[] = {
+static const ngx_http_mp4_atom_handler_t  ngx_http_mp4_minf_atoms[] = {
     { "vmhd", ngx_http_mp4_read_vmhd_atom },
     { "smhd", ngx_http_mp4_read_smhd_atom },
     { "dinf", ngx_http_mp4_read_dinf_atom },
@@ -460,7 +811,7 @@ static ngx_http_mp4_atom_handler_t  ngx_http_mp4_minf_atoms[] = {
     { NULL, NULL }
 };
 
-static ngx_http_mp4_atom_handler_t  ngx_http_mp4_stbl_atoms[] = {
+static const ngx_http_mp4_atom_handler_t  ngx_http_mp4_stbl_atoms[] = {
     { "stsd", ngx_http_mp4_read_stsd_atom },
     { "stts", ngx_http_mp4_read_stts_atom },
     { "stss", ngx_http_mp4_read_stss_atom },
@@ -473,17 +824,62 @@ static ngx_http_mp4_atom_handler_t  ngx_http_mp4_stbl_atoms[] = {
 };
 
 
+static void
+ngx_http_mp4_range(ngx_http_request_t *r, ngx_int_t *startp,
+    ngx_uint_t *lengthp)
+{
+    u_char      start_arg[] = "start";
+    u_char      end_arg[] = "end";
+    ngx_int_t   start, end;
+    ngx_uint_t  length;
+    ngx_str_t   value;
+
+    start = -1;
+    length = 0;
+
+    if (r->args.len) {
+
+        if (ngx_http_arg(r, start_arg, 5, &value) == NGX_OK) {
+
+            /*
+             * A Flash player may send start value with a lot of digits
+             * after dot so a custom function is used instead of ngx_atofp().
+             */
+
+            start = ngx_http_mp4_atofp(value.data, value.len, 3);
+        }
+
+        if (ngx_http_arg(r, end_arg, 3, &value) == NGX_OK) {
+
+            end = ngx_http_mp4_atofp(value.data, value.len, 3);
+
+            if (end > 0) {
+                if (start < 0) {
+                    start = 0;
+                }
+
+                if (end > start) {
+                    length = end - start;
+                }
+            }
+        }
+    }
+
+    *startp = start;
+    *lengthp = length;
+}
+
+
 static ngx_int_t
 ngx_http_mp4_handler(ngx_http_request_t *r)
 {
     u_char                    *last;
     size_t                     root;
-    ngx_int_t                  rc, start, end;
+    ngx_int_t                  rc, start;
     ngx_uint_t                 level, length;
-    ngx_str_t                  path, value;
+    ngx_str_t                  path;
     ngx_log_t                 *log;
-    ngx_buf_t                 *b;
-    ngx_chain_t                out;
+    ngx_file_t                *file;
     ngx_http_mp4_file_t       *mp4;
     ngx_open_file_info_t       of;
     ngx_http_core_loc_conf_t  *clcf;
@@ -507,16 +903,17 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    log = r->connection->log;
+    log = ngx_safe_request_log(r);
 
-    path.len = last - path.data;
+    ngx_safe_str_shrink(&path, last - path.data);
 
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
                    "http mp4 filename: \"%V\"", &path);
 
-    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+    clcf = ngx_http_mp4_core_loc_conf(r);
 
-    ngx_memzero(&of, sizeof(ngx_open_file_info_t));
+    /* Safe C: of holds pointers, so it is zeroed by assignment, not memset */
+    of = (ngx_open_file_info_t) { 0 };
 
     of.read_ahead = clcf->read_ahead;
     of.directio = NGX_MAX_OFF_T_VALUE;
@@ -529,7 +926,8 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    if (ngx_open_cached_file(clcf->open_file_cache, &path, &of, r->pool)
+    if (ngx_open_cached_file(ngx_http_mp4_open_file_cache(clcf), &path, &of,
+                             r->pool)
         != NGX_OK)
     {
         switch (of.err) {
@@ -563,8 +961,7 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
         }
 
         if (rc != NGX_HTTP_NOT_FOUND || clcf->log_not_found) {
-            ngx_log_error(level, log, of.err,
-                          "%s \"%s\" failed", of.failed, path.data);
+            ngx_http_mp4_log_open_failed(log, level, &of, &path);
         }
 
         return rc;
@@ -577,39 +974,12 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
     r->root_tested = !r->error_page;
     r->allow_ranges = 1;
 
-    start = -1;
-    length = 0;
     r->headers_out.content_length_n = of.size;
     mp4 = NULL;
-    b = NULL;
 
-    if (r->args.len) {
-
-        if (ngx_http_arg(r, (u_char *) "start", 5, &value) == NGX_OK) {
-
-            /*
-             * A Flash player may send start value with a lot of digits
-             * after dot so a custom function is used instead of ngx_atofp().
-             */
-
-            start = ngx_http_mp4_atofp(value.data, value.len, 3);
-        }
-
-        if (ngx_http_arg(r, (u_char *) "end", 3, &value) == NGX_OK) {
-
-            end = ngx_http_mp4_atofp(value.data, value.len, 3);
-
-            if (end > 0) {
-                if (start < 0) {
-                    start = 0;
-                }
-
-                if (end > start) {
-                    length = end - start;
-                }
-            }
-        }
-    }
+    /* Safe C: the start and end arguments are read in their own function,
+       which keeps this one small enough for the checker */
+    ngx_http_mp4_range(r, &start, &length);
 
     if (start >= 0) {
         r->single_range = 1;
@@ -619,9 +989,15 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
-        mp4->file.fd = of.fd;
-        mp4->file.name = path;
-        mp4->file.log = r->connection->log;
+        /* Safe C: the file is its own block of r->pool, as a library struct
+           with pointers of its own may not sit inside a pool struct */
+        file = ngx_http_mp4_file_open(r->pool, of.fd, &path,
+                                      ngx_safe_request_log(r), 0);
+        if (file == NULL) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+
+        mp4->file = file;
         mp4->end = of.size;
         mp4->start = (ngx_uint_t) start;
         mp4->length = length;
@@ -630,11 +1006,7 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
         switch (ngx_http_mp4_process(mp4)) {
 
         case NGX_DECLINED:
-            if (mp4->buffer) {
-                ngx_pfree(r->pool, mp4->buffer);
-            }
-
-            ngx_pfree(r->pool, mp4);
+            ngx_http_mp4_free(r, mp4);
             mp4 = NULL;
 
             break;
@@ -644,39 +1016,47 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
             break;
 
         default: /* NGX_ERROR */
-            if (mp4->buffer) {
-                ngx_pfree(r->pool, mp4->buffer);
-            }
-
-            ngx_pfree(r->pool, mp4);
+            ngx_http_mp4_free(r, mp4);
 
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
     }
 
-    log->action = "sending mp4 to client";
+    /* Safe C: sending is its own function, which keeps this one small
+       enough for the checker */
+    return ngx_http_mp4_send(r, clcf, &of, &path, log, mp4);
+}
 
-    if (clcf->directio <= of.size) {
+
+static ngx_int_t
+ngx_http_mp4_send(ngx_http_request_t *r, ngx_http_core_loc_conf_t *clcf,
+    ngx_open_file_info_t *of, const ngx_str_t *path, ngx_log_t *log,
+    ngx_http_mp4_file_t *_Nullable mp4)
+{
+    ngx_int_t  rc;
+
+    ngx_safe_log_set_action(log, "sending mp4 to client");
+
+    if (clcf->directio <= of->size) {
 
         /*
          * DIRECTIO is set on transfer only
          * to allow kernel to cache "moov" atom
          */
 
-        if (ngx_directio_on(of.fd) == NGX_FILE_ERROR) {
-            ngx_log_error(NGX_LOG_ALERT, log, ngx_errno,
-                          ngx_directio_on_n " \"%s\" failed", path.data);
+        if (ngx_http_mp4_directio_on(of->fd) == NGX_FILE_ERROR) {
+            ngx_http_mp4_log_directio_failed(log, ngx_errno, path);
         }
 
-        of.is_directio = 1;
+        of->is_directio = 1;
 
         if (mp4) {
-            mp4->file.directio = 1;
+            mp4->file->directio = 1;
         }
     }
 
     r->headers_out.status = NGX_HTTP_OK;
-    r->headers_out.last_modified_time = of.mtime;
+    r->headers_out.last_modified_time = of->mtime;
 
     if (ngx_http_set_etag(r) != NGX_OK) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
@@ -687,15 +1067,9 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
     }
 
     if (mp4 == NULL) {
-        b = ngx_calloc_buf(r->pool);
-        if (b == NULL) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
-        }
-
-        b->file = ngx_pcalloc(r->pool, sizeof(ngx_file_t));
-        if (b->file == NULL) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
-        }
+        /* Safe C: the whole file is sent by its own function, which keeps
+           this one small enough for the checker */
+        return ngx_http_mp4_send_file(r, of, path, log);
     }
 
     rc = ngx_http_send_header(r);
@@ -704,35 +1078,66 @@ ngx_http_mp4_handler(ngx_http_request_t *r)
         return rc;
     }
 
-    if (mp4) {
-        return ngx_http_output_filter(r, mp4->out);
+    return ngx_http_output_filter(r, mp4->out);
+}
+
+
+/* the file is sent whole: no start or end argument, or the mp4 was declined */
+static ngx_int_t
+ngx_http_mp4_send_file(ngx_http_request_t *r, const ngx_open_file_info_t *of,
+    const ngx_str_t *path, ngx_log_t *log)
+{
+    ngx_int_t     rc;
+    ngx_buf_t    *b;
+    ngx_chain_t  *out;
+
+    b = ngx_calloc_buf(r->pool);
+    if (b == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    /* Safe C: filled here, not after the header is sent; the values are
+       the same */
+    b->file = ngx_http_mp4_file_open(r->pool, of->fd, path, log,
+                                     of->is_directio);
+    if (b->file == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    rc = ngx_http_send_header(r);
+
+    if (rc == NGX_ERROR || rc > NGX_OK || r->header_only) {
+        return rc;
     }
 
     b->file_pos = 0;
-    b->file_last = of.size;
+    b->file_last = of->size;
 
     b->in_file = b->file_last ? 1 : 0;
     b->last_buf = (r == r->main) ? 1 : 0;
     b->last_in_chain = 1;
     b->sync = (b->last_buf || b->in_file) ? 0 : 1;
 
-    b->file->fd = of.fd;
-    b->file->name = path;
-    b->file->log = log;
-    b->file->directio = of.is_directio;
+    /* Safe C: a chain link holds pool pointers, so it is a block of the pool,
+       not a local */
+    out = ngx_pcalloc(r->pool, sizeof(ngx_chain_t));
+    if (out == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
 
-    out.buf = b;
-    out.next = NULL;
+    out->buf = b;
+    out->next = NULL;
 
-    return ngx_http_output_filter(r, &out);
+    return ngx_http_output_filter(r, out);
 }
 
 
 static ngx_int_t
-ngx_http_mp4_atofp(u_char *line, size_t n, size_t point)
+ngx_http_mp4_atofp(u_char *__counted_by(n) line, size_t n, size_t point)
 {
     ngx_int_t   value, cutoff, cutlim;
     ngx_uint_t  dot;
+    u_char     *p;
 
     /* same as ngx_atofp(), but allows additional digits */
 
@@ -745,9 +1150,9 @@ ngx_http_mp4_atofp(u_char *line, size_t n, size_t point)
 
     dot = 0;
 
-    for (value = 0; n--; line++) {
+    for (value = 0, p = line; p < line + n; p++) {
 
-        if (*line == '.') {
+        if (*p == '.') {
             if (dot) {
                 return NGX_ERROR;
             }
@@ -756,7 +1161,7 @@ ngx_http_mp4_atofp(u_char *line, size_t n, size_t point)
             continue;
         }
 
-        if (*line < '0' || *line > '9') {
+        if (*p < '0' || *p > '9') {
             return NGX_ERROR;
         }
 
@@ -764,11 +1169,11 @@ ngx_http_mp4_atofp(u_char *line, size_t n, size_t point)
             continue;
         }
 
-        if (value >= cutoff && (value > cutoff || *line - '0' > cutlim)) {
+        if (value >= cutoff && (value > cutoff || *p - '0' > cutlim)) {
             return NGX_ERROR;
         }
 
-        value = value * 10 + (*line - '0');
+        value = value * 10 + (*p - '0');
         point -= dot;
     }
 
@@ -790,14 +1195,14 @@ ngx_http_mp4_process(ngx_http_mp4_file_t *mp4)
     off_t                  start_offset, end_offset, adjustment;
     ngx_int_t              rc;
     ngx_uint_t             i, j;
-    ngx_chain_t          **prev;
+    ngx_chain_t           *last;
     ngx_http_mp4_trak_t   *trak;
     ngx_http_mp4_conf_t   *conf;
 
-    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mp4 start:%ui, length:%ui", mp4->start, mp4->length);
 
-    conf = ngx_http_get_module_loc_conf(mp4->request, ngx_http_mp4_module);
+    conf = ngx_http_mp4_loc_conf(mp4->request);
 
     mp4->buffer_size = conf->buffer_size;
 
@@ -807,104 +1212,94 @@ ngx_http_mp4_process(ngx_http_mp4_file_t *mp4)
     }
 
     if (mp4->trak.nelts == 0) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "no mp4 trak atoms were found in \"%s\"",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_NO_TRAK);
         return NGX_ERROR;
     }
 
     if (mp4->mdat_atom.buf == NULL) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "no mp4 mdat atom was found in \"%s\"",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_NO_MDAT);
         return NGX_ERROR;
     }
 
-    prev = &mp4->out;
-
     if (mp4->ftyp_atom.buf) {
-        *prev = &mp4->ftyp_atom;
-        prev = &mp4->ftyp_atom.next;
+        mp4->out = &mp4->ftyp_atom;
+        mp4->ftyp_atom.next = &mp4->moov_atom;
+
+    } else {
+        mp4->out = &mp4->moov_atom;
     }
 
-    *prev = &mp4->moov_atom;
-    prev = &mp4->moov_atom.next;
+    last = &mp4->moov_atom;
 
     if (mp4->mvhd_atom.buf) {
         mp4->moov_size += mp4->mvhd_atom_buf.last - mp4->mvhd_atom_buf.pos;
-        *prev = &mp4->mvhd_atom;
-        prev = &mp4->mvhd_atom.next;
+        ngx_http_mp4_append(last, &mp4->mvhd_atom);
     }
 
     start_offset = mp4->end;
     end_offset = 0;
-    trak = mp4->trak.elts;
-
     for (i = 0; i < mp4->trak.nelts; i++) {
+        trak = ngx_http_mp4_traks_at(&mp4->trak, i);
 
-        if (ngx_http_mp4_update_stts_atom(mp4, &trak[i]) != NGX_OK) {
+        if (ngx_http_mp4_update_stts_atom(mp4, trak) != NGX_OK) {
             return NGX_ERROR;
         }
 
-        if (ngx_http_mp4_update_stss_atom(mp4, &trak[i]) != NGX_OK) {
+        if (ngx_http_mp4_update_stss_atom(mp4, trak) != NGX_OK) {
             return NGX_ERROR;
         }
 
-        ngx_http_mp4_update_ctts_atom(mp4, &trak[i]);
+        ngx_http_mp4_update_ctts_atom(mp4, trak);
 
-        if (ngx_http_mp4_update_stsc_atom(mp4, &trak[i]) != NGX_OK) {
+        if (ngx_http_mp4_update_stsc_atom(mp4, trak) != NGX_OK) {
             return NGX_ERROR;
         }
 
-        if (ngx_http_mp4_update_stsz_atom(mp4, &trak[i]) != NGX_OK) {
+        if (ngx_http_mp4_update_stsz_atom(mp4, trak) != NGX_OK) {
             return NGX_ERROR;
         }
 
-        if (trak[i].out[NGX_HTTP_MP4_CO64_DATA].buf) {
-            if (ngx_http_mp4_update_co64_atom(mp4, &trak[i]) != NGX_OK) {
+        if (trak->out[NGX_HTTP_MP4_CO64_DATA].buf) {
+            if (ngx_http_mp4_update_co64_atom(mp4, trak) != NGX_OK) {
                 return NGX_ERROR;
             }
 
         } else {
-            if (ngx_http_mp4_update_stco_atom(mp4, &trak[i]) != NGX_OK) {
+            if (ngx_http_mp4_update_stco_atom(mp4, trak) != NGX_OK) {
                 return NGX_ERROR;
             }
         }
 
-        ngx_http_mp4_update_stbl_atom(mp4, &trak[i]);
-        ngx_http_mp4_update_minf_atom(mp4, &trak[i]);
-        ngx_http_mp4_update_mdhd_atom(mp4, &trak[i]);
-        trak[i].size += trak[i].hdlr_size;
-        ngx_http_mp4_update_mdia_atom(mp4, &trak[i]);
-        trak[i].size += trak[i].tkhd_size;
-        ngx_http_mp4_update_edts_atom(mp4, &trak[i]);
-        ngx_http_mp4_update_trak_atom(mp4, &trak[i]);
+        ngx_http_mp4_update_stbl_atom(mp4, trak);
+        ngx_http_mp4_update_minf_atom(mp4, trak);
+        ngx_http_mp4_update_mdhd_atom(mp4, trak);
+        trak->size += trak->hdlr_size;
+        ngx_http_mp4_update_mdia_atom(mp4, trak);
+        trak->size += trak->tkhd_size;
+        ngx_http_mp4_update_edts_atom(mp4, trak);
+        ngx_http_mp4_update_trak_atom(mp4, trak);
 
-        mp4->moov_size += trak[i].size;
+        mp4->moov_size += trak->size;
 
-        if (start_offset > trak[i].start_offset) {
-            start_offset = trak[i].start_offset;
+        if (start_offset > trak->start_offset) {
+            start_offset = trak->start_offset;
         }
 
-        if (end_offset < trak[i].end_offset) {
-            end_offset = trak[i].end_offset;
+        if (end_offset < trak->end_offset) {
+            end_offset = trak->end_offset;
         }
 
-        *prev = &trak[i].out[NGX_HTTP_MP4_TRAK_ATOM];
-        prev = &trak[i].out[NGX_HTTP_MP4_TRAK_ATOM].next;
+        ngx_http_mp4_append(last, &trak->out[NGX_HTTP_MP4_TRAK_ATOM]);
 
         for (j = 0; j < NGX_HTTP_MP4_LAST_ATOM + 1; j++) {
-            if (trak[i].out[j].buf) {
-                *prev = &trak[i].out[j];
-                prev = &trak[i].out[j].next;
+            if (trak->out[j].buf) {
+                ngx_http_mp4_append(last, &trak->out[j]);
             }
         }
     }
 
     if (end_offset <= start_offset) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "no data between start time and end time in \"%s\"",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_NO_DATA_IN_RANGE);
         return NGX_ERROR;
     }
 
@@ -914,12 +1309,10 @@ ngx_http_mp4_process(ngx_http_mp4_file_t *mp4)
     ngx_mp4_set_atom_name(mp4->moov_atom_header, 'm', 'o', 'o', 'v');
     mp4->content_length += mp4->moov_size;
 
-    *prev = &mp4->mdat_atom;
+    ngx_http_mp4_append(last, &mp4->mdat_atom);
 
-    if (start_offset >= mp4->mdat_data.buf->file_last) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "start time is out mp4 mdat atom in \"%s\"",
-                      mp4->file.name.data);
+    if (start_offset >= mp4->mdat_data_buf.file_last) {
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_START_TIME_OUT_MDAT);
         return NGX_ERROR;
     }
 
@@ -927,19 +1320,34 @@ ngx_http_mp4_process(ngx_http_mp4_file_t *mp4)
                  + ngx_http_mp4_update_mdat_atom(mp4, start_offset, end_offset)
                  - start_offset;
 
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mp4 adjustment:%O", adjustment);
 
     for (i = 0; i < mp4->trak.nelts; i++) {
-        if (trak[i].out[NGX_HTTP_MP4_CO64_DATA].buf) {
-            ngx_http_mp4_adjust_co64_atom(mp4, &trak[i], adjustment);
+        trak = ngx_http_mp4_traks_at(&mp4->trak, i);
+        if (trak->out[NGX_HTTP_MP4_CO64_DATA].buf) {
+            ngx_http_mp4_adjust_co64_atom(mp4, trak, adjustment);
         } else {
-            ngx_http_mp4_adjust_stco_atom(mp4, &trak[i], (int32_t) adjustment);
+            ngx_http_mp4_adjust_stco_atom(mp4, trak, (int32_t) adjustment);
         }
     }
 
     return NGX_OK;
 }
+
+
+/*
+ * Safe C: a table entry is 4 or 8 big-endian bytes at any address; a
+ * uint32_t * would claim an alignment the atom data does not have
+ */
+typedef struct {
+    u_char    value[4];
+} ngx_mp4_uint32_t;
+
+
+typedef struct {
+    u_char    value[8];
+} ngx_mp4_uint64_t;
 
 
 typedef struct {
@@ -956,7 +1364,7 @@ typedef struct {
 
 static ngx_int_t
 ngx_http_mp4_read_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_atom_handler_t *atom, uint64_t atom_data_size)
+    const ngx_http_mp4_atom_handler_t *__bidi_indexable atom, uint64_t atom_data_size)
 {
     off_t        end;
     size_t       atom_header_size;
@@ -964,21 +1372,28 @@ ngx_http_mp4_read_atom(ngx_http_mp4_file_t *mp4,
     uint64_t     atom_size;
     ngx_int_t    rc;
     ngx_uint_t   n;
+    const char  *__null_terminated name;
+    ngx_int_t  (*handler)(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size);
 
     end = mp4->offset + atom_data_size;
 
     while (mp4->offset < end) {
 
+        if (end - mp4->offset < (off_t) sizeof(uint32_t)) {
+            ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_ATOM_TRUNCATED);
+            return NGX_ERROR;
+        }
+
         if (ngx_http_mp4_read(mp4, sizeof(uint32_t)) != NGX_OK) {
             return NGX_ERROR;
         }
 
-        atom_header = mp4->buffer_pos;
+        atom_header = ngx_http_mp4_buffer_pos(mp4);
         atom_size = ngx_mp4_get_32value(atom_header);
         atom_header_size = sizeof(ngx_mp4_atom_header_t);
 
         if (atom_size == 0) {
-            ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+            ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                            "mp4 atom end");
             return NGX_OK;
         }
@@ -987,6 +1402,12 @@ ngx_http_mp4_read_atom(ngx_http_mp4_file_t *mp4,
 
             if (atom_size == 1) {
 
+                if (end - mp4->offset < (off_t) sizeof(ngx_mp4_atom_header64_t))
+                {
+                    ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_ATOM_TRUNCATED);
+                    return NGX_ERROR;
+                }
+
                 if (ngx_http_mp4_read(mp4, sizeof(ngx_mp4_atom_header64_t))
                     != NGX_OK)
                 {
@@ -994,52 +1415,55 @@ ngx_http_mp4_read_atom(ngx_http_mp4_file_t *mp4,
                 }
 
                 /* 64-bit atom size */
-                atom_header = mp4->buffer_pos;
+                atom_header = ngx_http_mp4_buffer_pos(mp4);
                 atom_size = ngx_mp4_get_64value(atom_header + 8);
                 atom_header_size = sizeof(ngx_mp4_atom_header64_t);
 
                 if (atom_size < sizeof(ngx_mp4_atom_header64_t)) {
-                    ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                                  "\"%s\" mp4 atom is too small:%uL",
-                                  mp4->file.name.data, atom_size);
+                    ngx_http_mp4_log_name_size(mp4,
+                        NGX_HTTP_MP4_MSG_ATOM_TOO_SMALL, atom_size);
                     return NGX_ERROR;
                 }
 
             } else {
-                ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                              "\"%s\" mp4 atom is too small:%uL",
-                              mp4->file.name.data, atom_size);
+                ngx_http_mp4_log_name_size(mp4, NGX_HTTP_MP4_MSG_ATOM_TOO_SMALL,
+                                           atom_size);
                 return NGX_ERROR;
             }
+        }
+
+        if (atom_size > (uint64_t) (NGX_MAX_OFF_T_VALUE - mp4->offset)
+            || mp4->offset + (off_t) atom_size > end)
+        {
+            ngx_http_mp4_log_name_size(mp4, NGX_HTTP_MP4_MSG_ATOM_TOO_LARGE,
+                                       atom_size);
+            return NGX_ERROR;
         }
 
         if (ngx_http_mp4_read(mp4, sizeof(ngx_mp4_atom_header_t)) != NGX_OK) {
             return NGX_ERROR;
         }
 
-        atom_header = mp4->buffer_pos;
+        atom_header = ngx_http_mp4_buffer_pos(mp4);
         atom_name = atom_header + sizeof(uint32_t);
 
-        ngx_log_debug4(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug4(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "mp4 atom: %*s @%O:%uL",
                        (size_t) 4, atom_name, mp4->offset, atom_size);
 
-        if (atom_size > (uint64_t) (NGX_MAX_OFF_T_VALUE - mp4->offset)
-            || mp4->offset + (off_t) atom_size > end)
-        {
-            ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                          "\"%s\" mp4 atom too large:%uL",
-                          mp4->file.name.data, atom_size);
-            return NGX_ERROR;
-        }
+        for (n = 0; (name = atom[n].name) != NULL; n++) {
 
-        for (n = 0; atom[n].name; n++) {
-
-            if (ngx_strncmp(atom_name, atom[n].name, 4) == 0) {
+            if (ngx_memcmp(atom_name, __null_terminated_to_indexable(name), 4)
+                == 0)
+            {
+                handler = atom[n].handler;
+                if (handler == NULL) {
+                    return NGX_ERROR;
+                }
 
                 ngx_mp4_atom_next(mp4, atom_header_size);
 
-                rc = atom[n].handler(mp4, atom_size - atom_header_size);
+                rc = handler(mp4, atom_size - atom_header_size);
                 if (rc != NGX_OK) {
                     return rc;
                 }
@@ -1074,8 +1498,7 @@ ngx_http_mp4_read(ngx_http_mp4_file_t *mp4, size_t size)
     }
 
     if (mp4->buffer_size < size) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 file truncated", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_FILE_TRUNCATED);
         return NGX_ERROR;
     }
 
@@ -1088,7 +1511,7 @@ ngx_http_mp4_read(ngx_http_mp4_file_t *mp4, size_t size)
         mp4->buffer_start = mp4->buffer;
     }
 
-    n = ngx_read_file(&mp4->file, mp4->buffer_start, mp4->buffer_size,
+    n = ngx_read_file(mp4->file, mp4->buffer_start, mp4->buffer_size,
                       mp4->offset);
 
     if (n == NGX_ERROR) {
@@ -1096,9 +1519,7 @@ ngx_http_mp4_read(ngx_http_mp4_file_t *mp4, size_t size)
     }
 
     if ((size_t) n != mp4->buffer_size) {
-        ngx_log_error(NGX_LOG_CRIT, mp4->file.log, 0,
-                      ngx_read_file_n " read only %z of %z from \"%s\"",
-                      n, mp4->buffer_size, mp4->file.name.data);
+        ngx_http_mp4_log_short_read(mp4, n);
         return NGX_ERROR;
     }
 
@@ -1116,20 +1537,18 @@ ngx_http_mp4_read_ftyp_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     size_t      atom_size;
     ngx_buf_t  *atom;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 ftyp atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 ftyp atom");
 
     if (atom_data_size > 1024
         || ngx_mp4_atom_data(mp4) + (size_t) atom_data_size > mp4->buffer_end)
     {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 ftyp atom is too large:%uL",
-                      mp4->file.name.data, atom_data_size);
+        ngx_http_mp4_log_name_size(mp4, NGX_HTTP_MP4_MSG_FTYP_ATOM_TOO_LARGE,
+                                   atom_data_size);
         return NGX_ERROR;
     }
 
     if (mp4->ftyp_atom.buf) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 ftyp atom in \"%s\"", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_FTYP);
         return NGX_ERROR;
     }
 
@@ -1179,7 +1598,7 @@ ngx_http_mp4_read_moov_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_buf_t            *atom;
     ngx_http_mp4_conf_t  *conf;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 moov atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 moov atom");
 
     no_mdat = (mp4->mdat_atom.buf == NULL);
 
@@ -1192,24 +1611,21 @@ ngx_http_mp4_read_moov_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     }
 
     if (mp4->moov_atom.buf) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 moov atom in \"%s\"", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_MOOV);
         return NGX_ERROR;
     }
 
-    conf = ngx_http_get_module_loc_conf(mp4->request, ngx_http_mp4_module);
+    conf = ngx_http_mp4_loc_conf(mp4->request);
 
     if (atom_data_size > mp4->buffer_size) {
 
         if (atom_data_size > conf->max_buffer_size) {
-            ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                          "\"%s\" mp4 moov atom is too large:%uL, "
-                          "you may want to increase mp4_max_buffer_size",
-                          mp4->file.name.data, atom_data_size);
+            ngx_http_mp4_log_name_size(mp4,
+                NGX_HTTP_MP4_MSG_MOOV_ATOM_TOO_LARGE, atom_data_size);
             return NGX_ERROR;
         }
 
-        ngx_pfree(mp4->request->pool, mp4->buffer);
+        /* the old buffer is freed with the request pool */
         mp4->buffer = NULL;
         mp4->buffer_pos = NULL;
         mp4->buffer_end = NULL;
@@ -1222,10 +1638,7 @@ ngx_http_mp4_read_moov_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
         return NGX_ERROR;
     }
 
-    mp4->trak.elts = &mp4->traks;
-    mp4->trak.size = sizeof(ngx_http_mp4_trak_t);
-    mp4->trak.nalloc = 2;
-    mp4->trak.pool = mp4->request->pool;
+    ngx_http_mp4_trak_init(mp4);
 
     atom = &mp4->moov_atom_buf;
     atom->temporary = 1;
@@ -1236,7 +1649,7 @@ ngx_http_mp4_read_moov_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
     rc = ngx_http_mp4_read_atom(mp4, ngx_http_mp4_moov_atoms, atom_data_size);
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 moov atom done");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 moov atom done");
 
     if (no_mdat) {
         mp4->buffer_start = mp4->buffer_pos;
@@ -1262,16 +1675,15 @@ ngx_http_mp4_read_mdat_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 {
     ngx_buf_t  *data;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 mdat atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 mdat atom");
 
     if (mp4->mdat_atom.buf) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 mdat atom in \"%s\"", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_MDAT);
         return NGX_ERROR;
     }
 
     data = &mp4->mdat_data_buf;
-    data->file = &mp4->file;
+    data->file = mp4->file;
     data->in_file = 1;
     data->last_buf = (mp4->request == mp4->request->main) ? 1 : 0;
     data->last_in_chain = 1;
@@ -1304,10 +1716,10 @@ ngx_http_mp4_update_mdat_atom(ngx_http_mp4_file_t *mp4, off_t start_offset,
     ngx_buf_t  *atom;
 
     atom_data_size = end_offset - start_offset;
-    mp4->mdat_data.buf->file_pos = start_offset;
-    mp4->mdat_data.buf->file_last = end_offset;
+    mp4->mdat_data_buf.file_pos = start_offset;
+    mp4->mdat_data_buf.file_last = end_offset;
 
-    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mdat new offset @%O:%O", start_offset, atom_data_size);
 
     atom_header = mp4->mdat_atom_header;
@@ -1394,11 +1806,10 @@ ngx_http_mp4_read_mvhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_mp4_mvhd_atom_t    *mvhd_atom;
     ngx_mp4_mvhd64_atom_t  *mvhd64_atom;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 mvhd atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 mvhd atom");
 
     if (mp4->mvhd_atom.buf) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 mvhd atom in \"%s\"", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_MVHD);
         return NGX_ERROR;
     }
 
@@ -1408,8 +1819,7 @@ ngx_http_mp4_read_mvhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_mp4_set_atom_name(atom_header, 'm', 'v', 'h', 'd');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_mvhd_atom_t) > atom_data_size) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 mvhd atom too small", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_MVHD_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -1422,9 +1832,7 @@ ngx_http_mp4_read_mvhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
         /* version 1: 64-bit duration */
 
         if (ngx_mp4_atom_data_size(ngx_mp4_mvhd64_atom_t) > atom_data_size) {
-            ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                          "\"%s\" mp4 mvhd atom too small",
-                          mp4->file.name.data);
+            ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_MVHD_ATOM_TOO_SMALL);
             return NGX_ERROR;
         }
 
@@ -1434,16 +1842,15 @@ ngx_http_mp4_read_mvhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
     mp4->timescale = timescale;
 
-    ngx_log_debug3(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug3(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mvhd timescale:%uD, duration:%uL, time:%.3fs",
                    timescale, duration, (double) duration / timescale);
 
     start_time = (uint64_t) mp4->start * timescale / 1000;
 
     if (duration < start_time) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 start time exceeds file duration",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4,
+            NGX_HTTP_MP4_MSG_START_TIME_EXCEEDS_FILE_DURATION);
         return NGX_ERROR;
     }
 
@@ -1457,7 +1864,7 @@ ngx_http_mp4_read_mvhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
         }
     }
 
-    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mvhd new duration:%uL, time:%.3fs",
                    duration, (double) duration / timescale);
 
@@ -1487,15 +1894,16 @@ ngx_http_mp4_read_mvhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 static ngx_int_t
 ngx_http_mp4_read_trak_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 {
-    u_char               *atom_header, *atom_end;
+    u_char               *atom_header;
+    size_t                atom_end;
     off_t                 atom_file_end;
     ngx_int_t             rc;
     ngx_buf_t            *atom;
     ngx_http_mp4_trak_t  *trak;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 trak atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 trak atom");
 
-    trak = ngx_array_push(&mp4->trak);
+    trak = ngx_http_mp4_traks_push(&mp4->trak);
     if (trak == NULL) {
         return NGX_ERROR;
     }
@@ -1505,6 +1913,9 @@ ngx_http_mp4_read_trak_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     atom_header = ngx_mp4_atom_header(mp4);
     ngx_mp4_set_atom_name(atom_header, 't', 'r', 'a', 'k');
 
+    /* Safe C: the buffer call may change what mp4 holds, so trak is read again */
+    trak = ngx_mp4_last_trak(mp4);
+
     atom = &trak->trak_atom_buf;
     atom->temporary = 1;
     atom->pos = atom_header;
@@ -1512,19 +1923,27 @@ ngx_http_mp4_read_trak_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
     trak->out[NGX_HTTP_MP4_TRAK_ATOM].buf = atom;
 
-    atom_end = mp4->buffer_pos + (size_t) atom_data_size;
+    /*
+     * Safe C: an offset from buffer_start, not a pointer: the call below may
+     * change what mp4 holds. buffer_start is set once, so the result is the
+     * same.
+     */
+    atom_end = ngx_http_mp4_buffer_pos(mp4) - mp4->buffer_start
+               + (size_t) atom_data_size;
     atom_file_end = mp4->offset + atom_data_size;
 
     rc = ngx_http_mp4_read_atom(mp4, ngx_http_mp4_trak_atoms, atom_data_size);
 
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mp4 trak atom: %i", rc);
 
     if (rc == NGX_DECLINED) {
         /* skip this trak */
+        /* Safe C: read again, as above; the trak atoms push no trak */
+        trak = ngx_mp4_last_trak(mp4);
         ngx_memzero(trak, sizeof(ngx_http_mp4_trak_t));
         mp4->trak.nelts--;
-        mp4->buffer_pos = atom_end;
+        mp4->buffer_pos = mp4->buffer_start + atom_end;
         mp4->offset = atom_file_end;
         return NGX_OK;
     }
@@ -1534,8 +1953,8 @@ ngx_http_mp4_read_trak_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static void
-ngx_http_mp4_update_trak_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_trak_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     ngx_buf_t  *atom;
 
@@ -1548,9 +1967,8 @@ ngx_http_mp4_update_trak_atom(ngx_http_mp4_file_t *mp4,
 static ngx_int_t
 ngx_http_mp4_read_cmov_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 {
-    ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                  "\"%s\" mp4 compressed moov atom (cmov) is not supported",
-                  mp4->file.name.data);
+    ngx_http_mp4_log_name(mp4,
+                          NGX_HTTP_MP4_MSG_COMPRESSED_MOOV_ATOM_NOT_SUPPORTED);
 
     return NGX_ERROR;
 }
@@ -1608,7 +2026,7 @@ ngx_http_mp4_read_tkhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_mp4_tkhd_atom_t    *tkhd_atom;
     ngx_mp4_tkhd64_atom_t  *tkhd64_atom;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 tkhd atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 tkhd atom");
 
     atom_header = ngx_mp4_atom_header(mp4);
     tkhd_atom = (ngx_mp4_tkhd_atom_t *) atom_header;
@@ -1616,8 +2034,7 @@ ngx_http_mp4_read_tkhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_mp4_set_atom_name(tkhd_atom, 't', 'k', 'h', 'd');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_tkhd_atom_t) > atom_data_size) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 tkhd atom too small", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_TKHD_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -1629,23 +2046,21 @@ ngx_http_mp4_read_tkhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
         /* version 1: 64-bit duration */
 
         if (ngx_mp4_atom_data_size(ngx_mp4_tkhd64_atom_t) > atom_data_size) {
-            ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                          "\"%s\" mp4 tkhd atom too small",
-                          mp4->file.name.data);
+            ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_TKHD_ATOM_TOO_SMALL);
             return NGX_ERROR;
         }
 
         duration = ngx_mp4_get_64value(tkhd64_atom->duration);
     }
 
-    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "tkhd duration:%uL, time:%.3fs",
                    duration, (double) duration / mp4->timescale);
 
     start_time = (uint64_t) mp4->start * mp4->timescale / 1000;
 
     if (duration <= start_time) {
-        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "tkhd duration is less than start time");
         return NGX_DECLINED;
     }
@@ -1660,7 +2075,7 @@ ngx_http_mp4_read_tkhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
         }
     }
 
-    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "tkhd new duration:%uL, time:%.3fs",
                    duration, (double) duration / mp4->timescale);
 
@@ -1669,8 +2084,7 @@ ngx_http_mp4_read_tkhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_TKHD_ATOM].buf) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 tkhd atom in \"%s\"", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_TKHD);
         return NGX_ERROR;
     }
 
@@ -1706,7 +2120,7 @@ ngx_http_mp4_read_mdia_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_buf_t            *atom;
     ngx_http_mp4_trak_t  *trak;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "process mdia atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "process mdia atom");
 
     atom_header = ngx_mp4_atom_header(mp4);
     ngx_mp4_set_atom_name(atom_header, 'm', 'd', 'i', 'a');
@@ -1714,8 +2128,7 @@ ngx_http_mp4_read_mdia_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_MDIA_ATOM].buf) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 mdia atom in \"%s\"", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_MDIA);
         return NGX_ERROR;
     }
 
@@ -1731,8 +2144,8 @@ ngx_http_mp4_read_mdia_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static void
-ngx_http_mp4_update_mdia_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_mdia_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     ngx_buf_t  *atom;
 
@@ -1781,7 +2194,7 @@ ngx_http_mp4_read_mdhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_mp4_mdhd_atom_t    *mdhd_atom;
     ngx_mp4_mdhd64_atom_t  *mdhd64_atom;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 mdhd atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 mdhd atom");
 
     atom_header = ngx_mp4_atom_header(mp4);
     mdhd_atom = (ngx_mp4_mdhd_atom_t *) atom_header;
@@ -1789,8 +2202,7 @@ ngx_http_mp4_read_mdhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_mp4_set_atom_name(mdhd_atom, 'm', 'd', 'h', 'd');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_mdhd_atom_t) > atom_data_size) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 mdhd atom too small", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_MDHD_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -1803,9 +2215,7 @@ ngx_http_mp4_read_mdhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
         /* version 1: 64-bit duration and 32-bit timescale */
 
         if (ngx_mp4_atom_data_size(ngx_mp4_mdhd64_atom_t) > atom_data_size) {
-            ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                          "\"%s\" mp4 mdhd atom too small",
-                          mp4->file.name.data);
+            ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_MDHD_ATOM_TOO_SMALL);
             return NGX_ERROR;
         }
 
@@ -1813,14 +2223,14 @@ ngx_http_mp4_read_mdhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
         duration = ngx_mp4_get_64value(mdhd64_atom->duration);
     }
 
-    ngx_log_debug3(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug3(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mdhd timescale:%uD, duration:%uL, time:%.3fs",
                    timescale, duration, (double) duration / timescale);
 
     start_time = (uint64_t) mp4->start * timescale / 1000;
 
     if (duration <= start_time) {
-        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "mdhd duration is less than start time");
         return NGX_DECLINED;
     }
@@ -1835,7 +2245,7 @@ ngx_http_mp4_read_mdhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
         }
     }
 
-    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mdhd new duration:%uL, time:%.3fs",
                    duration, (double) duration / timescale);
 
@@ -1844,8 +2254,7 @@ ngx_http_mp4_read_mdhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_MDHD_ATOM].buf) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 mdhd atom in \"%s\"", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_MDHD);
         return NGX_ERROR;
     }
 
@@ -1869,8 +2278,8 @@ ngx_http_mp4_read_mdhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static void
-ngx_http_mp4_update_mdhd_atom(ngx_http_mp4_file_t *mp4,
-            ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_mdhd_atom(const ngx_http_mp4_file_t *mp4,
+            ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     ngx_buf_t              *atom;
     ngx_mp4_mdhd_atom_t    *mdhd_atom;
@@ -1903,7 +2312,7 @@ ngx_http_mp4_read_hdlr_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_buf_t            *atom;
     ngx_http_mp4_trak_t  *trak;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 hdlr atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 hdlr atom");
 
     atom_header = ngx_mp4_atom_header(mp4);
     atom_size = sizeof(ngx_mp4_atom_header_t) + (size_t) atom_data_size;
@@ -1913,8 +2322,7 @@ ngx_http_mp4_read_hdlr_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_HDLR_ATOM].buf) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 hdlr atom in \"%s\"", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_HDLR);
         return NGX_ERROR;
     }
 
@@ -1939,7 +2347,7 @@ ngx_http_mp4_read_minf_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_buf_t            *atom;
     ngx_http_mp4_trak_t  *trak;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "process minf atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "process minf atom");
 
     atom_header = ngx_mp4_atom_header(mp4);
     ngx_mp4_set_atom_name(atom_header, 'm', 'i', 'n', 'f');
@@ -1947,8 +2355,7 @@ ngx_http_mp4_read_minf_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_MINF_ATOM].buf) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 minf atom in \"%s\"", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_MINF);
         return NGX_ERROR;
     }
 
@@ -1964,8 +2371,8 @@ ngx_http_mp4_read_minf_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static void
-ngx_http_mp4_update_minf_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_minf_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     ngx_buf_t  *atom;
 
@@ -1986,7 +2393,7 @@ ngx_http_mp4_read_vmhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_buf_t            *atom;
     ngx_http_mp4_trak_t  *trak;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 vmhd atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 vmhd atom");
 
     atom_header = ngx_mp4_atom_header(mp4);
     atom_size = sizeof(ngx_mp4_atom_header_t) + (size_t) atom_data_size;
@@ -1998,9 +2405,7 @@ ngx_http_mp4_read_vmhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     if (trak->out[NGX_HTTP_MP4_VMHD_ATOM].buf
         || trak->out[NGX_HTTP_MP4_SMHD_ATOM].buf)
     {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 vmhd/smhd atom in \"%s\"",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_VMHD_SMHD);
         return NGX_ERROR;
     }
 
@@ -2026,7 +2431,7 @@ ngx_http_mp4_read_smhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_buf_t            *atom;
     ngx_http_mp4_trak_t  *trak;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 smhd atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 smhd atom");
 
     atom_header = ngx_mp4_atom_header(mp4);
     atom_size = sizeof(ngx_mp4_atom_header_t) + (size_t) atom_data_size;
@@ -2038,9 +2443,7 @@ ngx_http_mp4_read_smhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     if (trak->out[NGX_HTTP_MP4_VMHD_ATOM].buf
         || trak->out[NGX_HTTP_MP4_SMHD_ATOM].buf)
     {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 vmhd/smhd atom in \"%s\"",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_VMHD_SMHD);
         return NGX_ERROR;
     }
 
@@ -2066,7 +2469,7 @@ ngx_http_mp4_read_dinf_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_buf_t            *atom;
     ngx_http_mp4_trak_t  *trak;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 dinf atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 dinf atom");
 
     atom_header = ngx_mp4_atom_header(mp4);
     atom_size = sizeof(ngx_mp4_atom_header_t) + (size_t) atom_data_size;
@@ -2076,8 +2479,7 @@ ngx_http_mp4_read_dinf_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_DINF_ATOM].buf) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 dinf atom in \"%s\"", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_DINF);
         return NGX_ERROR;
     }
 
@@ -2102,7 +2504,7 @@ ngx_http_mp4_read_stbl_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_buf_t            *atom;
     ngx_http_mp4_trak_t  *trak;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "process stbl atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "process stbl atom");
 
     atom_header = ngx_mp4_atom_header(mp4);
     ngx_mp4_set_atom_name(atom_header, 's', 't', 'b', 'l');
@@ -2110,8 +2512,7 @@ ngx_http_mp4_read_stbl_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_STBL_ATOM].buf) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 stbl atom in \"%s\"", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_STBL);
         return NGX_ERROR;
     }
 
@@ -2127,8 +2528,8 @@ ngx_http_mp4_read_stbl_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static void
-ngx_http_mp4_update_edts_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_edts_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     ngx_buf_t            *atom;
     ngx_mp4_elst_atom_t  *elst_atom;
@@ -2138,7 +2539,7 @@ ngx_http_mp4_update_edts_atom(ngx_http_mp4_file_t *mp4,
         return;
     }
 
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mp4 edts atom update prefix:%uL", trak->prefix);
 
     edts_atom = &trak->edts_atom;
@@ -2180,8 +2581,8 @@ ngx_http_mp4_update_edts_atom(ngx_http_mp4_file_t *mp4,
 
 
 static void
-ngx_http_mp4_update_stbl_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_stbl_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     ngx_buf_t  *atom;
 
@@ -2214,7 +2615,7 @@ ngx_http_mp4_read_stsd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
     /* sample description atom */
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 stsd atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 stsd atom");
 
     atom_header = ngx_mp4_atom_header(mp4);
     stsd_atom = (ngx_mp4_stsd_atom_t *) atom_header;
@@ -2224,12 +2625,11 @@ ngx_http_mp4_read_stsd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     ngx_mp4_set_atom_name(stsd_atom, 's', 't', 's', 'd');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_stsd_atom_t) > atom_data_size) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 stsd atom too small", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STSD_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
-    ngx_log_debug3(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug3(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "stsd entries:%uD, media:%*s",
                    ngx_mp4_get_32value(stsd_atom->entries),
                    (size_t) 4, stsd_atom->media_name);
@@ -2237,8 +2637,7 @@ ngx_http_mp4_read_stsd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_STSD_ATOM].buf) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 stsd atom in \"%s\"", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_STSD);
         return NGX_ERROR;
     }
 
@@ -2281,28 +2680,26 @@ ngx_http_mp4_read_stts_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
     /* time-to-sample atom */
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 stts atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 stts atom");
 
     atom_header = ngx_mp4_atom_header(mp4);
     stts_atom = (ngx_mp4_stts_atom_t *) atom_header;
     ngx_mp4_set_atom_name(stts_atom, 's', 't', 't', 's');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_stts_atom_t) > atom_data_size) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 stts atom too small", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STTS_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
     entries = ngx_mp4_get_32value(stts_atom->entries);
 
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mp4 time-to-sample entries:%uD", entries);
 
     if (ngx_mp4_atom_data_size(ngx_mp4_stts_atom_t)
         + (uint64_t) entries * sizeof(ngx_mp4_stts_entry_t) > atom_data_size)
     {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 stts atom too small", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STTS_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -2312,8 +2709,7 @@ ngx_http_mp4_read_stts_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_STTS_ATOM].buf) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 stts atom in \"%s\"", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_STTS);
         return NGX_ERROR;
     }
 
@@ -2339,8 +2735,8 @@ ngx_http_mp4_read_stts_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static ngx_int_t
-ngx_http_mp4_update_stts_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_stts_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     size_t                atom_size;
     ngx_buf_t            *atom, *data;
@@ -2351,15 +2747,13 @@ ngx_http_mp4_update_stts_atom(ngx_http_mp4_file_t *mp4,
      * from mdia.mdhd atom which may reside after mdia.minf
      */
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mp4 stts atom update");
 
     data = trak->out[NGX_HTTP_MP4_STTS_DATA].buf;
 
     if (data == NULL) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "no mp4 stts atoms were found in \"%s\"",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_NO_STTS);
         return NGX_ERROR;
     }
 
@@ -2371,13 +2765,17 @@ ngx_http_mp4_update_stts_atom(ngx_http_mp4_file_t *mp4,
         return NGX_ERROR;
     }
 
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "time-to-sample entries:%uD", trak->time_to_sample_entries);
 
     atom_size = sizeof(ngx_mp4_stts_atom_t) + (data->last - data->pos);
     trak->size += atom_size;
 
     atom = trak->out[NGX_HTTP_MP4_STTS_ATOM].buf;
+
+    if (atom == NULL) {
+        return NGX_ERROR;
+    }
     stts_atom = (ngx_mp4_stts_atom_t *) atom->pos;
     ngx_mp4_set_32value(stts_atom->size, atom_size);
     ngx_mp4_set_32value(stts_atom->entries, trak->time_to_sample_entries);
@@ -2387,8 +2785,8 @@ ngx_http_mp4_update_stts_atom(ngx_http_mp4_file_t *mp4,
 
 
 static ngx_int_t
-ngx_http_mp4_crop_stts_data(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, ngx_uint_t start)
+ngx_http_mp4_crop_stts_data(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, ngx_uint_t start)
 {
     uint32_t               count, duration, rest, key_prefix;
     uint64_t               start_time;
@@ -2399,13 +2797,13 @@ ngx_http_mp4_crop_stts_data(ngx_http_mp4_file_t *mp4,
     if (start) {
         start_sec = mp4->start;
 
-        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "mp4 stts crop start_time:%ui", start_sec);
 
     } else if (mp4->length) {
         start_sec = mp4->length;
 
-        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "mp4 stts crop end_time:%ui", start_sec);
 
     } else {
@@ -2413,6 +2811,10 @@ ngx_http_mp4_crop_stts_data(ngx_http_mp4_file_t *mp4,
     }
 
     data = trak->out[NGX_HTTP_MP4_STTS_DATA].buf;
+
+    if (data == NULL) {
+        return NGX_ERROR;
+    }
 
     start_time = (uint64_t) start_sec * trak->timescale / 1000 + trak->prefix;
 
@@ -2425,7 +2827,7 @@ ngx_http_mp4_crop_stts_data(ngx_http_mp4_file_t *mp4,
         count = ngx_mp4_get_32value(entry->count);
         duration = ngx_mp4_get_32value(entry->duration);
 
-        ngx_log_debug3(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug3(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "time:%uL, count:%uD, duration:%uD",
                        start_time, count, duration);
 
@@ -2442,16 +2844,15 @@ ngx_http_mp4_crop_stts_data(ngx_http_mp4_file_t *mp4,
     }
 
     if (start) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "start time is out mp4 stts samples in \"%s\"",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4,
+                              NGX_HTTP_MP4_MSG_START_TIME_OUT_STTS_SAMPLES);
 
         return NGX_ERROR;
 
     } else {
         trak->end_sample = trak->start_sample + start_sample;
 
-        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "end_sample:%ui", trak->end_sample);
 
         return NGX_OK;
@@ -2486,20 +2887,22 @@ found:
 
         ngx_mp4_set_32value(entry->count, count - rest);
         data->pos = (u_char *) entry;
+        data->last = data->last;
         trak->time_to_sample_entries = entries;
         trak->start_sample = start_sample;
 
-        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "start_sample:%ui, new count:%uD",
                        trak->start_sample, count - rest);
 
     } else {
         ngx_mp4_set_32value(entry->count, rest);
+        data->pos = data->pos;
         data->last = (u_char *) (entry + 1);
         trak->time_to_sample_entries -= entries - 1;
         trak->end_sample = trak->start_sample + start_sample;
 
-        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "end_sample:%ui, new count:%uD",
                        trak->end_sample, rest);
     }
@@ -2509,16 +2912,18 @@ found:
 
 
 static ngx_int_t
-ngx_http_mp4_seek_key_frame(ngx_http_mp4_file_t *mp4, ngx_http_mp4_trak_t *trak,
+ngx_http_mp4_seek_key_frame(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak,
     uint32_t start_sample, uint32_t *key_prefix)
 {
-    uint32_t              sample, *entry, *end;
+    uint32_t              sample;
+    ngx_mp4_uint32_t     *entry, *end;
     ngx_buf_t            *data;
     ngx_http_mp4_conf_t  *conf;
 
     *key_prefix = 0;
 
-    conf = ngx_http_get_module_loc_conf(mp4->request, ngx_http_mp4_module);
+    conf = ngx_http_mp4_loc_conf(mp4->request);
     if (!conf->start_key_frame) {
         return NGX_OK;
     }
@@ -2528,8 +2933,8 @@ ngx_http_mp4_seek_key_frame(ngx_http_mp4_file_t *mp4, ngx_http_mp4_trak_t *trak,
         return NGX_OK;
     }
 
-    entry = (uint32_t *) data->pos;
-    end = (uint32_t *) data->last;
+    entry = (ngx_mp4_uint32_t *) data->pos;
+    end = (ngx_mp4_uint32_t *) data->last;
 
     /* sync samples starts from 1 */
     start_sample++;
@@ -2538,9 +2943,7 @@ ngx_http_mp4_seek_key_frame(ngx_http_mp4_file_t *mp4, ngx_http_mp4_trak_t *trak,
         sample = ngx_mp4_get_32value(entry);
 
         if (sample == 0) {
-            ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                          "zero sync sample in \"%s\"",
-                          mp4->file.name.data);
+            ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_ZERO_SYNC_SAMPLE);
             return NGX_ERROR;
         }
 
@@ -2552,7 +2955,7 @@ ngx_http_mp4_seek_key_frame(ngx_http_mp4_file_t *mp4, ngx_http_mp4_trak_t *trak,
         entry++;
     }
 
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mp4 key frame prefix:%uD", *key_prefix);
 
     return NGX_OK;
@@ -2579,28 +2982,26 @@ ngx_http_mp4_read_stss_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
     /* sync samples atom */
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 stss atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 stss atom");
 
     atom_header = ngx_mp4_atom_header(mp4);
     stss_atom = (ngx_http_mp4_stss_atom_t *) atom_header;
     ngx_mp4_set_atom_name(stss_atom, 's', 't', 's', 's');
 
     if (ngx_mp4_atom_data_size(ngx_http_mp4_stss_atom_t) > atom_data_size) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 stss atom too small", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STSS_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
     entries = ngx_mp4_get_32value(stss_atom->entries);
 
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "sync sample entries:%uD", entries);
 
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_STSS_ATOM].buf) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 stss atom in \"%s\"", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_STSS);
         return NGX_ERROR;
     }
 
@@ -2616,8 +3017,7 @@ ngx_http_mp4_read_stss_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     if (ngx_mp4_atom_data_size(ngx_http_mp4_stss_atom_t)
         + (uint64_t) entries * sizeof(uint32_t) > atom_data_size)
     {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 stss atom too small", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STSS_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -2638,11 +3038,12 @@ ngx_http_mp4_read_stss_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static ngx_int_t
-ngx_http_mp4_update_stss_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_stss_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     size_t                     atom_size;
-    uint32_t                   sample, start_sample, *entry, *end;
+    uint32_t                   sample, start_sample;
+    ngx_mp4_uint32_t          *entry, *end;
     ngx_buf_t                 *atom, *data;
     ngx_http_mp4_stss_atom_t  *stss_atom;
 
@@ -2652,7 +3053,7 @@ ngx_http_mp4_update_stss_atom(ngx_http_mp4_file_t *mp4,
      * atom which may reside after mdia.minf
      */
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mp4 stss atom update");
 
     data = trak->out[NGX_HTTP_MP4_STSS_DATA].buf;
@@ -2664,12 +3065,12 @@ ngx_http_mp4_update_stss_atom(ngx_http_mp4_file_t *mp4,
     ngx_http_mp4_crop_stss_data(mp4, trak, 1);
     ngx_http_mp4_crop_stss_data(mp4, trak, 0);
 
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "sync sample entries:%uD", trak->sync_samples_entries);
 
     if (trak->sync_samples_entries) {
-        entry = (uint32_t *) data->pos;
-        end = (uint32_t *) data->last;
+        entry = (ngx_mp4_uint32_t *) data->pos;
+        end = (ngx_mp4_uint32_t *) data->last;
 
         start_sample = trak->start_sample;
 
@@ -2688,6 +3089,10 @@ ngx_http_mp4_update_stss_atom(ngx_http_mp4_file_t *mp4,
     trak->size += atom_size;
 
     atom = trak->out[NGX_HTTP_MP4_STSS_ATOM].buf;
+
+    if (atom == NULL) {
+        return NGX_ERROR;
+    }
     stss_atom = (ngx_http_mp4_stss_atom_t *) atom->pos;
 
     ngx_mp4_set_32value(stss_atom->size, atom_size);
@@ -2698,10 +3103,11 @@ ngx_http_mp4_update_stss_atom(ngx_http_mp4_file_t *mp4,
 
 
 static void
-ngx_http_mp4_crop_stss_data(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, ngx_uint_t start)
+ngx_http_mp4_crop_stss_data(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, ngx_uint_t start)
 {
-    uint32_t     sample, start_sample, *entry, *end;
+    uint32_t     sample, start_sample;
+    ngx_mp4_uint32_t  *entry, *end;
     ngx_buf_t   *data;
     ngx_uint_t   entries;
 
@@ -2710,13 +3116,13 @@ ngx_http_mp4_crop_stss_data(ngx_http_mp4_file_t *mp4,
     if (start) {
         start_sample = trak->start_sample + 1;
 
-        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "mp4 stss crop start_sample:%uD", start_sample);
 
     } else if (mp4->length) {
         start_sample = trak->end_sample + 1;
 
-        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "mp4 stss crop end_sample:%uD", start_sample);
 
     } else {
@@ -2725,14 +3131,18 @@ ngx_http_mp4_crop_stss_data(ngx_http_mp4_file_t *mp4,
 
     data = trak->out[NGX_HTTP_MP4_STSS_DATA].buf;
 
+    if (data == NULL) {
+        return;
+    }
+
     entries = trak->sync_samples_entries;
-    entry = (uint32_t *) data->pos;
-    end = (uint32_t *) data->last;
+    entry = (ngx_mp4_uint32_t *) data->pos;
+    end = (ngx_mp4_uint32_t *) data->last;
 
     while (entry < end) {
         sample = ngx_mp4_get_32value(entry);
 
-        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "sync:%uD", sample);
 
         if (sample >= start_sample) {
@@ -2743,16 +3153,18 @@ ngx_http_mp4_crop_stss_data(ngx_http_mp4_file_t *mp4,
         entry++;
     }
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "sample is out of mp4 stss atom");
 
 found:
 
     if (start) {
         data->pos = (u_char *) entry;
+        data->last = data->last;
         trak->sync_samples_entries = entries;
 
     } else {
+        data->pos = data->pos;
         data->last = (u_char *) entry;
         trak->sync_samples_entries -= entries;
     }
@@ -2784,28 +3196,26 @@ ngx_http_mp4_read_ctts_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
     /* composition offsets atom */
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 ctts atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 ctts atom");
 
     atom_header = ngx_mp4_atom_header(mp4);
     ctts_atom = (ngx_mp4_ctts_atom_t *) atom_header;
     ngx_mp4_set_atom_name(ctts_atom, 'c', 't', 't', 's');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_ctts_atom_t) > atom_data_size) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 ctts atom too small", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_CTTS_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
     entries = ngx_mp4_get_32value(ctts_atom->entries);
 
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "composition offset entries:%uD", entries);
 
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_CTTS_ATOM].buf) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 ctts atom in \"%s\"", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_CTTS);
         return NGX_ERROR;
     }
 
@@ -2821,8 +3231,7 @@ ngx_http_mp4_read_ctts_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     if (ngx_mp4_atom_data_size(ngx_mp4_ctts_atom_t)
         + (uint64_t) entries * sizeof(ngx_mp4_ctts_entry_t) > atom_data_size)
     {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 ctts atom too small", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_CTTS_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -2843,8 +3252,8 @@ ngx_http_mp4_read_ctts_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static void
-ngx_http_mp4_update_ctts_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_ctts_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     size_t                atom_size;
     ngx_buf_t            *atom, *data;
@@ -2856,7 +3265,7 @@ ngx_http_mp4_update_ctts_atom(ngx_http_mp4_file_t *mp4,
      * atom which may reside after mdia.minf
      */
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mp4 ctts atom update");
 
     data = trak->out[NGX_HTTP_MP4_CTTS_DATA].buf;
@@ -2868,7 +3277,7 @@ ngx_http_mp4_update_ctts_atom(ngx_http_mp4_file_t *mp4,
     ngx_http_mp4_crop_ctts_data(mp4, trak, 1);
     ngx_http_mp4_crop_ctts_data(mp4, trak, 0);
 
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "composition offset entries:%uD",
                    trak->composition_offset_entries);
 
@@ -2882,6 +3291,10 @@ ngx_http_mp4_update_ctts_atom(ngx_http_mp4_file_t *mp4,
     trak->size += atom_size;
 
     atom = trak->out[NGX_HTTP_MP4_CTTS_ATOM].buf;
+
+    if (atom == NULL) {
+        return;
+    }
     ctts_atom = (ngx_mp4_ctts_atom_t *) atom->pos;
 
     ngx_mp4_set_32value(ctts_atom->size, atom_size);
@@ -2892,8 +3305,8 @@ ngx_http_mp4_update_ctts_atom(ngx_http_mp4_file_t *mp4,
 
 
 static void
-ngx_http_mp4_crop_ctts_data(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, ngx_uint_t start)
+ngx_http_mp4_crop_ctts_data(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, ngx_uint_t start)
 {
     uint32_t               count, start_sample, rest;
     ngx_buf_t             *data;
@@ -2905,13 +3318,13 @@ ngx_http_mp4_crop_ctts_data(ngx_http_mp4_file_t *mp4,
     if (start) {
         start_sample = trak->start_sample + 1;
 
-        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "mp4 ctts crop start_sample:%uD", start_sample);
 
     } else if (mp4->length) {
         start_sample = trak->end_sample - trak->start_sample + 1;
 
-        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "mp4 ctts crop end_sample:%uD", start_sample);
 
     } else {
@@ -2920,6 +3333,10 @@ ngx_http_mp4_crop_ctts_data(ngx_http_mp4_file_t *mp4,
 
     data = trak->out[NGX_HTTP_MP4_CTTS_DATA].buf;
 
+    if (data == NULL) {
+        return;
+    }
+
     entries = trak->composition_offset_entries;
     entry = (ngx_mp4_ctts_entry_t *) data->pos;
     end = (ngx_mp4_ctts_entry_t *) data->last;
@@ -2927,7 +3344,7 @@ ngx_http_mp4_crop_ctts_data(ngx_http_mp4_file_t *mp4,
     while (entry < end) {
         count = ngx_mp4_get_32value(entry->count);
 
-        ngx_log_debug3(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug3(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "sample:%uD, count:%uD, offset:%uD",
                        start_sample, count, ngx_mp4_get_32value(entry->offset));
 
@@ -2943,6 +3360,7 @@ ngx_http_mp4_crop_ctts_data(ngx_http_mp4_file_t *mp4,
 
     if (start) {
         data->pos = (u_char *) end;
+        data->last = data->last;
         trak->composition_offset_entries = 0;
     }
 
@@ -2953,10 +3371,12 @@ found:
     if (start) {
         ngx_mp4_set_32value(entry->count, count - rest);
         data->pos = (u_char *) entry;
+        data->last = data->last;
         trak->composition_offset_entries = entries;
 
     } else {
         ngx_mp4_set_32value(entry->count, rest);
+        data->pos = data->pos;
         data->last = (u_char *) (entry + 1);
         trak->composition_offset_entries -= entries - 1;
     }
@@ -2983,28 +3403,26 @@ ngx_http_mp4_read_stsc_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
     /* sample-to-chunk atom */
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 stsc atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 stsc atom");
 
     atom_header = ngx_mp4_atom_header(mp4);
     stsc_atom = (ngx_mp4_stsc_atom_t *) atom_header;
     ngx_mp4_set_atom_name(stsc_atom, 's', 't', 's', 'c');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_stsc_atom_t) > atom_data_size) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 stsc atom too small", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STSC_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
     entries = ngx_mp4_get_32value(stsc_atom->entries);
 
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "sample-to-chunk entries:%uD", entries);
 
     if (ngx_mp4_atom_data_size(ngx_mp4_stsc_atom_t)
         + (uint64_t) entries * sizeof(ngx_mp4_stsc_entry_t) > atom_data_size)
     {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 stsc atom too small", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STSC_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -3014,8 +3432,7 @@ ngx_http_mp4_read_stsc_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_STSC_ATOM].buf) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 stsc atom in \"%s\"", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_STSC);
         return NGX_ERROR;
     }
 
@@ -3041,8 +3458,8 @@ ngx_http_mp4_read_stsc_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static ngx_int_t
-ngx_http_mp4_update_stsc_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_stsc_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     size_t                 atom_size;
     uint32_t               chunk;
@@ -3056,22 +3473,19 @@ ngx_http_mp4_update_stsc_atom(ngx_http_mp4_file_t *mp4,
      * atom which may reside after mdia.minf
      */
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mp4 stsc atom update");
 
     data = trak->out[NGX_HTTP_MP4_STSC_DATA].buf;
 
     if (data == NULL) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "no mp4 stsc atoms were found in \"%s\"",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_NO_STSC);
         return NGX_ERROR;
     }
 
     if (trak->sample_to_chunk_entries == 0) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "zero number of entries in stsc atom in \"%s\"",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4,
+                              NGX_HTTP_MP4_MSG_ZERO_NUMBER_OF_ENTRIES_STSC);
         return NGX_ERROR;
     }
 
@@ -3083,7 +3497,7 @@ ngx_http_mp4_update_stsc_atom(ngx_http_mp4_file_t *mp4,
         return NGX_ERROR;
     }
 
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "sample-to-chunk entries:%uD",
                    trak->sample_to_chunk_entries);
 
@@ -3103,6 +3517,10 @@ ngx_http_mp4_update_stsc_atom(ngx_http_mp4_file_t *mp4,
     trak->size += atom_size;
 
     atom = trak->out[NGX_HTTP_MP4_STSC_ATOM].buf;
+
+    if (atom == NULL) {
+        return NGX_ERROR;
+    }
     stsc_atom = (ngx_mp4_stsc_atom_t *) atom->pos;
 
     ngx_mp4_set_32value(stsc_atom->size, atom_size);
@@ -3113,8 +3531,8 @@ ngx_http_mp4_update_stsc_atom(ngx_http_mp4_file_t *mp4,
 
 
 static ngx_int_t
-ngx_http_mp4_crop_stsc_data(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, ngx_uint_t start)
+ngx_http_mp4_crop_stsc_data(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, ngx_uint_t start)
 {
     uint64_t               n;
     uint32_t               start_sample, chunk, samples, id, next_chunk,
@@ -3128,7 +3546,7 @@ ngx_http_mp4_crop_stsc_data(ngx_http_mp4_file_t *mp4,
     if (start) {
         start_sample = (uint32_t) trak->start_sample;
 
-        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "mp4 stsc crop start_sample:%uD", start_sample);
 
     } else if (mp4->length) {
@@ -3150,7 +3568,7 @@ ngx_http_mp4_crop_stsc_data(ngx_http_mp4_file_t *mp4,
             start_sample -= samples;
         }
 
-        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "mp4 stsc crop end_sample:%uD, ext_samples:%uD",
                        start_sample, samples);
 
@@ -3159,6 +3577,10 @@ ngx_http_mp4_crop_stsc_data(ngx_http_mp4_file_t *mp4,
     }
 
     data = trak->out[NGX_HTTP_MP4_STSC_DATA].buf;
+
+    if (data == NULL) {
+        return NGX_ERROR;
+    }
 
     entry = (ngx_mp4_stsc_entry_t *) data->pos;
     end = (ngx_mp4_stsc_entry_t *) data->last;
@@ -3174,13 +3596,11 @@ ngx_http_mp4_crop_stsc_data(ngx_http_mp4_file_t *mp4,
         next_chunk = ngx_mp4_get_32value(entry->chunk);
 
         if (next_chunk < chunk) {
-            ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                          "unordered mp4 stsc chunks in \"%s\"",
-                          mp4->file.name.data);
+            ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_UNORDERED_STSC_CHUNKS);
             return NGX_ERROR;
         }
 
-        ngx_log_debug5(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug5(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "sample:%uD, chunk:%uD, chunks:%uD, "
                        "samples:%uD, id:%uD",
                        start_sample, chunk, next_chunk - chunk, samples, id);
@@ -3207,22 +3627,18 @@ ngx_http_mp4_crop_stsc_data(ngx_http_mp4_file_t *mp4,
     next_chunk = trak->chunks + 1;
 
     if (next_chunk < chunk) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "unordered mp4 stsc chunks in \"%s\"",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_UNORDERED_STSC_CHUNKS);
         return NGX_ERROR;
     }
 
-    ngx_log_debug4(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug4(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "sample:%uD, chunk:%uD, chunks:%uD, samples:%uD",
                    start_sample, chunk, next_chunk - chunk, samples);
 
     n = (uint64_t) (next_chunk - chunk) * samples;
 
     if (start_sample > n) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "%s time is out mp4 stsc chunks in \"%s\"",
-                      start ? "start" : "end", mp4->file.name.data);
+        ngx_http_mp4_log_stsc_time(mp4, start);
         return NGX_ERROR;
     }
 
@@ -3232,15 +3648,12 @@ found:
     entry--;
 
     if (samples == 0) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "zero number of samples in \"%s\"",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_ZERO_NUMBER_OF_SAMPLES);
         return NGX_ERROR;
     }
 
     if (chunk == 0) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "zero chunk in \"%s\"", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_ZERO_CHUNK);
         return NGX_ERROR;
     }
 
@@ -3250,6 +3663,7 @@ found:
 
     if (start) {
         data->pos = (u_char *) entry;
+        data->last = data->last;
 
         trak->sample_to_chunk_entries = entries;
         trak->start_chunk = target_chunk;
@@ -3259,17 +3673,19 @@ found:
 
         samples -= chunk_samples;
 
-        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "start_chunk:%ui, start_chunk_samples:%ui",
                        trak->start_chunk, trak->start_chunk_samples);
 
     } else {
         if (start_sample) {
+            data->pos = data->pos;
             data->last = (u_char *) (entry + 1);
             trak->sample_to_chunk_entries -= entries - 1;
             trak->end_chunk_samples = samples;
 
         } else {
+            data->pos = data->pos;
             data->last = (u_char *) entry;
             trak->sample_to_chunk_entries -= entries;
             trak->end_chunk_samples = prev_samples;
@@ -3286,7 +3702,7 @@ found:
         samples = chunk_samples;
         next_chunk = chunk + 1;
 
-        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "end_chunk:%ui, end_chunk_samples:%ui",
                        trak->end_chunk, trak->end_chunk_samples);
     }
@@ -3356,29 +3772,27 @@ ngx_http_mp4_read_stsz_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
     /* sample sizes atom */
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 stsz atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 stsz atom");
 
     atom_header = ngx_mp4_atom_header(mp4);
     stsz_atom = (ngx_mp4_stsz_atom_t *) atom_header;
     ngx_mp4_set_atom_name(stsz_atom, 's', 't', 's', 'z');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_stsz_atom_t) > atom_data_size) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 stsz atom too small", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STSZ_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
     size = ngx_mp4_get_32value(stsz_atom->uniform_size);
     entries = ngx_mp4_get_32value(stsz_atom->entries);
 
-    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "sample uniform size:%uD, entries:%uD", size, entries);
 
     trak = ngx_mp4_last_trak(mp4);
 
     if (trak->out[NGX_HTTP_MP4_STSZ_ATOM].buf) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 stsz atom in \"%s\"", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_STSZ);
         return NGX_ERROR;
     }
 
@@ -3397,9 +3811,7 @@ ngx_http_mp4_read_stsz_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
         if (ngx_mp4_atom_data_size(ngx_mp4_stsz_atom_t)
             + (uint64_t) entries * sizeof(uint32_t) > atom_data_size)
         {
-            ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                          "\"%s\" mp4 stsz atom too small",
-                          mp4->file.name.data);
+            ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STSZ_ATOM_TOO_SMALL);
             return NGX_ERROR;
         }
 
@@ -3427,12 +3839,14 @@ ngx_http_mp4_read_stsz_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static ngx_int_t
-ngx_http_mp4_update_stsz_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_stsz_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     size_t                atom_size;
-    uint32_t             *pos, *end, entries;
+    uint32_t              entries;
+    ngx_mp4_uint32_t     *pos, *end;
     ngx_buf_t            *atom, *data;
+    u_char            *data_last;
     ngx_mp4_stsz_atom_t  *stsz_atom;
 
     /*
@@ -3441,7 +3855,7 @@ ngx_http_mp4_update_stsz_atom(ngx_http_mp4_file_t *mp4,
      * atom which may reside after mdia.minf
      */
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mp4 stsz atom update");
 
     data = trak->out[NGX_HTTP_MP4_STSZ_DATA].buf;
@@ -3450,55 +3864,55 @@ ngx_http_mp4_update_stsz_atom(ngx_http_mp4_file_t *mp4,
         entries = trak->sample_sizes_entries;
 
         if (trak->start_sample >= entries) {
-            ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                          "start time is out mp4 stsz samples in \"%s\"",
-                          mp4->file.name.data);
+            ngx_http_mp4_log_name(mp4,
+                                  NGX_HTTP_MP4_MSG_START_TIME_OUT_STSZ_SAMPLES);
             return NGX_ERROR;
         }
 
         entries -= trak->start_sample;
-        data->pos += trak->start_sample * sizeof(uint32_t);
-        end = (uint32_t *) data->pos;
+        end = (ngx_mp4_uint32_t *)
+                  (data->pos + trak->start_sample * sizeof(uint32_t));
+        data->pos = (u_char *) end;
+        data->last = data->last;
 
         for (pos = end - trak->start_chunk_samples; pos < end; pos++) {
             trak->start_chunk_samples_size += ngx_mp4_get_32value(pos);
         }
 
-        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                        "chunk samples sizes:%uL",
                        trak->start_chunk_samples_size);
 
         if (trak->start_chunk_samples_size > (uint64_t) mp4->end) {
-            ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                          "too large mp4 start samples size in \"%s\"",
-                          mp4->file.name.data);
+            ngx_http_mp4_log_name(mp4,
+                NGX_HTTP_MP4_MSG_TOO_LARGE_START_SAMPLES_SIZE);
             return NGX_ERROR;
         }
 
         if (mp4->length) {
             if (trak->end_sample - trak->start_sample > entries) {
-                ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                              "end time is out mp4 stsz samples in \"%s\"",
-                              mp4->file.name.data);
+                ngx_http_mp4_log_name(mp4,
+                    NGX_HTTP_MP4_MSG_END_TIME_OUT_STSZ_SAMPLES);
                 return NGX_ERROR;
             }
 
             entries = trak->end_sample - trak->start_sample;
-            data->last = data->pos + entries * sizeof(uint32_t);
-            end = (uint32_t *) data->last;
+            data_last = data->pos + entries * sizeof(uint32_t);
+            data->pos = data->pos;
+            data->last = data_last;
+            end = (ngx_mp4_uint32_t *) data->last;
 
             for (pos = end - trak->end_chunk_samples; pos < end; pos++) {
                 trak->end_chunk_samples_size += ngx_mp4_get_32value(pos);
             }
 
-            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                            "mp4 stsz end_chunk_samples_size:%uL",
                            trak->end_chunk_samples_size);
 
             if (trak->end_chunk_samples_size > (uint64_t) mp4->end) {
-                ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                              "too large mp4 end samples size in \"%s\"",
-                              mp4->file.name.data);
+                ngx_http_mp4_log_name(mp4,
+                    NGX_HTTP_MP4_MSG_TOO_LARGE_END_SAMPLES_SIZE);
                 return NGX_ERROR;
             }
         }
@@ -3507,6 +3921,10 @@ ngx_http_mp4_update_stsz_atom(ngx_http_mp4_file_t *mp4,
         trak->size += atom_size;
 
         atom = trak->out[NGX_HTTP_MP4_STSZ_ATOM].buf;
+
+        if (atom == NULL) {
+            return NGX_ERROR;
+        }
         stsz_atom = (ngx_mp4_stsz_atom_t *) atom->pos;
 
         ngx_mp4_set_32value(stsz_atom->size, atom_size);
@@ -3537,27 +3955,25 @@ ngx_http_mp4_read_stco_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
     /* chunk offsets atom */
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 stco atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 stco atom");
 
     atom_header = ngx_mp4_atom_header(mp4);
     stco_atom = (ngx_mp4_stco_atom_t *) atom_header;
     ngx_mp4_set_atom_name(stco_atom, 's', 't', 'c', 'o');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_stco_atom_t) > atom_data_size) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 stco atom too small", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STCO_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
     entries = ngx_mp4_get_32value(stco_atom->entries);
 
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "chunks:%uD", entries);
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "chunks:%uD", entries);
 
     if (ngx_mp4_atom_data_size(ngx_mp4_stco_atom_t)
         + (uint64_t) entries * sizeof(uint32_t) > atom_data_size)
     {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 stco atom too small", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_STCO_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -3569,9 +3985,7 @@ ngx_http_mp4_read_stco_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     if (trak->out[NGX_HTTP_MP4_STCO_ATOM].buf
         || trak->out[NGX_HTTP_MP4_CO64_ATOM].buf)
     {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 stco/co64 atom in \"%s\"",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_STCO_CO64);
         return NGX_ERROR;
     }
 
@@ -3597,13 +4011,14 @@ ngx_http_mp4_read_stco_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static ngx_int_t
-ngx_http_mp4_update_stco_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_stco_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     size_t                atom_size;
     uint32_t              entries;
     uint64_t              chunk_offset, samples_size;
     ngx_buf_t            *atom, *data;
+    u_char            *data_last;
     ngx_mp4_stco_atom_t  *stco_atom;
 
     /*
@@ -3612,26 +4027,23 @@ ngx_http_mp4_update_stco_atom(ngx_http_mp4_file_t *mp4,
      * atom which may reside after mdia.minf
      */
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mp4 stco atom update");
 
     data = trak->out[NGX_HTTP_MP4_STCO_DATA].buf;
 
     if (data == NULL) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "no mp4 stco atoms were found in \"%s\"",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_NO_STCO);
         return NGX_ERROR;
     }
 
     if (trak->start_chunk >= trak->chunks) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "start time is out mp4 stco chunks in \"%s\"",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_START_TIME_OUT_STCO_CHUNKS);
         return NGX_ERROR;
     }
 
     data->pos += trak->start_chunk * sizeof(uint32_t);
+    data->last = data->last;
 
     chunk_offset = ngx_mp4_get_32value(data->pos);
     samples_size = trak->start_chunk_samples_size;
@@ -3639,29 +4051,28 @@ ngx_http_mp4_update_stco_atom(ngx_http_mp4_file_t *mp4,
     if (chunk_offset > (uint64_t) mp4->end - samples_size
         || chunk_offset + samples_size > NGX_MAX_UINT32_VALUE)
     {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "too large chunk offset in \"%s\"",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_TOO_LARGE_CHUNK_OFFSET);
         return NGX_ERROR;
     }
 
     trak->start_offset = chunk_offset + samples_size;
     ngx_mp4_set_32value(data->pos, trak->start_offset);
 
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "start chunk offset:%O", trak->start_offset);
 
     if (mp4->length) {
 
         if (trak->end_chunk > trak->chunks) {
-            ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                          "end time is out mp4 stco chunks in \"%s\"",
-                          mp4->file.name.data);
+            ngx_http_mp4_log_name(mp4,
+                                  NGX_HTTP_MP4_MSG_END_TIME_OUT_STCO_CHUNKS);
             return NGX_ERROR;
         }
 
         entries = trak->end_chunk - trak->start_chunk;
-        data->last = data->pos + entries * sizeof(uint32_t);
+        data_last = data->pos + entries * sizeof(uint32_t);
+        data->pos = data->pos;
+        data->last = data_last;
 
         if (entries) {
             chunk_offset = ngx_mp4_get_32value(data->last - sizeof(uint32_t));
@@ -3670,21 +4081,20 @@ ngx_http_mp4_update_stco_atom(ngx_http_mp4_file_t *mp4,
             if (chunk_offset > (uint64_t) mp4->end - samples_size
                 || chunk_offset + samples_size > NGX_MAX_UINT32_VALUE)
             {
-                ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                              "too large chunk offset in \"%s\"",
-                              mp4->file.name.data);
+                ngx_http_mp4_log_name(mp4,
+                                      NGX_HTTP_MP4_MSG_TOO_LARGE_CHUNK_OFFSET);
                 return NGX_ERROR;
             }
 
             trak->end_offset = chunk_offset + samples_size;
 
-            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                            "end chunk offset:%O", trak->end_offset);
         }
 
     } else {
         entries = trak->chunks - trak->start_chunk;
-        trak->end_offset = mp4->mdat_data.buf->file_last;
+        trak->end_offset = mp4->mdat_data_buf.file_last;
     }
 
     if (entries == 0) {
@@ -3696,6 +4106,10 @@ ngx_http_mp4_update_stco_atom(ngx_http_mp4_file_t *mp4,
     trak->size += atom_size;
 
     atom = trak->out[NGX_HTTP_MP4_STCO_ATOM].buf;
+
+    if (atom == NULL) {
+        return NGX_ERROR;
+    }
     stco_atom = (ngx_mp4_stco_atom_t *) atom->pos;
 
     ngx_mp4_set_32value(stco_atom->size, atom_size);
@@ -3706,10 +4120,11 @@ ngx_http_mp4_update_stco_atom(ngx_http_mp4_file_t *mp4,
 
 
 static void
-ngx_http_mp4_adjust_stco_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, int32_t adjustment)
+ngx_http_mp4_adjust_stco_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, int32_t adjustment)
 {
-    uint32_t    offset, *entry, *end;
+    uint32_t           offset;
+    ngx_mp4_uint32_t  *entry, *end;
     ngx_buf_t  *data;
 
     /*
@@ -3717,12 +4132,16 @@ ngx_http_mp4_adjust_stco_atom(ngx_http_mp4_file_t *mp4,
      * minimal start offset of all traks and new moov atom size
      */
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mp4 stco atom adjustment");
 
     data = trak->out[NGX_HTTP_MP4_STCO_DATA].buf;
-    entry = (uint32_t *) data->pos;
-    end = (uint32_t *) data->last;
+
+    if (data == NULL) {
+        return;
+    }
+    entry = (ngx_mp4_uint32_t *) data->pos;
+    end = (ngx_mp4_uint32_t *) data->last;
 
     while (entry < end) {
         offset = ngx_mp4_get_32value(entry);
@@ -3753,27 +4172,25 @@ ngx_http_mp4_read_co64_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
     /* chunk offsets atom */
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "mp4 co64 atom");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "mp4 co64 atom");
 
     atom_header = ngx_mp4_atom_header(mp4);
     co64_atom = (ngx_mp4_co64_atom_t *) atom_header;
     ngx_mp4_set_atom_name(co64_atom, 'c', 'o', '6', '4');
 
     if (ngx_mp4_atom_data_size(ngx_mp4_co64_atom_t) > atom_data_size) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 co64 atom too small", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_CO64_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
     entries = ngx_mp4_get_32value(co64_atom->entries);
 
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0, "chunks:%uD", entries);
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0, "chunks:%uD", entries);
 
     if (ngx_mp4_atom_data_size(ngx_mp4_co64_atom_t)
         + (uint64_t) entries * sizeof(uint64_t) > atom_data_size)
     {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "\"%s\" mp4 co64 atom too small", mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_CO64_ATOM_TOO_SMALL);
         return NGX_ERROR;
     }
 
@@ -3785,9 +4202,7 @@ ngx_http_mp4_read_co64_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
     if (trak->out[NGX_HTTP_MP4_STCO_ATOM].buf
         || trak->out[NGX_HTTP_MP4_CO64_ATOM].buf)
     {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "duplicate mp4 stco/co64 atom in \"%s\"",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_DUPLICATE_STCO_CO64);
         return NGX_ERROR;
     }
 
@@ -3813,12 +4228,13 @@ ngx_http_mp4_read_co64_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static ngx_int_t
-ngx_http_mp4_update_co64_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_co64_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     size_t                atom_size;
     uint64_t              entries, chunk_offset, samples_size;
     ngx_buf_t            *atom, *data;
+    u_char            *data_last;
     ngx_mp4_co64_atom_t  *co64_atom;
 
     /*
@@ -3827,75 +4243,70 @@ ngx_http_mp4_update_co64_atom(ngx_http_mp4_file_t *mp4,
      * atom which may reside after mdia.minf
      */
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mp4 co64 atom update");
 
     data = trak->out[NGX_HTTP_MP4_CO64_DATA].buf;
 
     if (data == NULL) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "no mp4 co64 atoms were found in \"%s\"",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_NO_CO64);
         return NGX_ERROR;
     }
 
     if (trak->start_chunk >= trak->chunks) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "start time is out mp4 co64 chunks in \"%s\"",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_START_TIME_OUT_CO64_CHUNKS);
         return NGX_ERROR;
     }
 
     data->pos += trak->start_chunk * sizeof(uint64_t);
+    data->last = data->last;
 
     chunk_offset = ngx_mp4_get_64value(data->pos);
     samples_size = trak->start_chunk_samples_size;
 
     if (chunk_offset > (uint64_t) mp4->end - samples_size) {
-        ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                      "too large chunk offset in \"%s\"",
-                      mp4->file.name.data);
+        ngx_http_mp4_log_name(mp4, NGX_HTTP_MP4_MSG_TOO_LARGE_CHUNK_OFFSET);
         return NGX_ERROR;
     }
 
     trak->start_offset = chunk_offset + samples_size;
     ngx_mp4_set_64value(data->pos, trak->start_offset);
 
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "start chunk offset:%O", trak->start_offset);
 
     if (mp4->length) {
 
         if (trak->end_chunk > trak->chunks) {
-            ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                          "end time is out mp4 co64 chunks in \"%s\"",
-                          mp4->file.name.data);
+            ngx_http_mp4_log_name(mp4,
+                                  NGX_HTTP_MP4_MSG_END_TIME_OUT_CO64_CHUNKS);
             return NGX_ERROR;
         }
 
         entries = trak->end_chunk - trak->start_chunk;
-        data->last = data->pos + entries * sizeof(uint64_t);
+        data_last = data->pos + entries * sizeof(uint64_t);
+        data->pos = data->pos;
+        data->last = data_last;
 
         if (entries) {
             chunk_offset = ngx_mp4_get_64value(data->last - sizeof(uint64_t));
             samples_size = trak->end_chunk_samples_size;
 
             if (chunk_offset > (uint64_t) mp4->end - samples_size) {
-                ngx_log_error(NGX_LOG_ERR, mp4->file.log, 0,
-                              "too large chunk offset in \"%s\"",
-                              mp4->file.name.data);
+                ngx_http_mp4_log_name(mp4,
+                                      NGX_HTTP_MP4_MSG_TOO_LARGE_CHUNK_OFFSET);
                 return NGX_ERROR;
             }
 
             trak->end_offset = chunk_offset + samples_size;
 
-            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                            "end chunk offset:%O", trak->end_offset);
         }
 
     } else {
         entries = trak->chunks - trak->start_chunk;
-        trak->end_offset = mp4->mdat_data.buf->file_last;
+        trak->end_offset = mp4->mdat_data_buf.file_last;
     }
 
     if (entries == 0) {
@@ -3907,6 +4318,10 @@ ngx_http_mp4_update_co64_atom(ngx_http_mp4_file_t *mp4,
     trak->size += atom_size;
 
     atom = trak->out[NGX_HTTP_MP4_CO64_ATOM].buf;
+
+    if (atom == NULL) {
+        return NGX_ERROR;
+    }
     co64_atom = (ngx_mp4_co64_atom_t *) atom->pos;
 
     ngx_mp4_set_32value(co64_atom->size, atom_size);
@@ -3917,10 +4332,11 @@ ngx_http_mp4_update_co64_atom(ngx_http_mp4_file_t *mp4,
 
 
 static void
-ngx_http_mp4_adjust_co64_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, off_t adjustment)
+ngx_http_mp4_adjust_co64_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, off_t adjustment)
 {
-    uint64_t    offset, *entry, *end;
+    uint64_t           offset;
+    ngx_mp4_uint64_t  *entry, *end;
     ngx_buf_t  *data;
 
     /*
@@ -3928,12 +4344,16 @@ ngx_http_mp4_adjust_co64_atom(ngx_http_mp4_file_t *mp4,
      * minimal start offset of all traks and new moov atom size
      */
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file.log, 0,
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, mp4->file->log, 0,
                    "mp4 co64 atom adjustment");
 
     data = trak->out[NGX_HTTP_MP4_CO64_DATA].buf;
-    entry = (uint64_t *) data->pos;
-    end = (uint64_t *) data->last;
+
+    if (data == NULL) {
+        return;
+    }
+    entry = (ngx_mp4_uint64_t *) data->pos;
+    end = (ngx_mp4_uint64_t *) data->last;
 
     while (entry < end) {
         offset = ngx_mp4_get_64value(entry);
@@ -3944,19 +4364,19 @@ ngx_http_mp4_adjust_co64_atom(ngx_http_mp4_file_t *mp4,
 }
 
 
-static char *
+static char *_Nullable
 ngx_http_mp4(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_http_core_loc_conf_t  *clcf;
 
-    clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
-    clcf->handler = ngx_http_mp4_handler;
+    clcf = ngx_http_mp4_core_loc_conf_cf(cf);
+    ngx_safe_http_set_content_handler(clcf, ngx_http_mp4_handler);
 
     return NGX_CONF_OK;
 }
 
 
-static void *
+static void *_Nullable
 ngx_http_mp4_create_conf(ngx_conf_t *cf)
 {
     ngx_http_mp4_conf_t  *conf;
@@ -3974,11 +4394,11 @@ ngx_http_mp4_create_conf(ngx_conf_t *cf)
 }
 
 
-static char *
+static char *_Nullable
 ngx_http_mp4_merge_conf(ngx_conf_t *cf, void *parent, void *child)
 {
-    ngx_http_mp4_conf_t *prev = parent;
-    ngx_http_mp4_conf_t *conf = child;
+    ngx_http_mp4_conf_t *__single prev = parent;
+    ngx_http_mp4_conf_t *__single conf = child;
 
     ngx_conf_merge_size_value(conf->buffer_size, prev->buffer_size, 512 * 1024);
     ngx_conf_merge_size_value(conf->max_buffer_size, prev->max_buffer_size,

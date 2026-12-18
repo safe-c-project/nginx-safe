@@ -1,0 +1,23 @@
+# What Safe C does with each nginx 2026 CVE put back into the port (run.sh). One line per CVE:
+#   <id> <reference result> <result here> [what run.sh checks]
+# The reference result is what the reduced Safe C program in the compiler tree gets
+# (clang/utils/safe-c/cve/nginx/expect.txt): rejected, stopped, zeroed or missed.
+# <id>.patch is the upstream fix taken back out of the port. Results here:
+#   rejected TEXT          check.sh with the patch fails with an error that has TEXT
+#   bounded FUNC ACCESS    the patch builds; the lines it changes and FUNC are checked code (no __unsafe), and the
+#                          IR of FUNC has an "indexing above upper bound" check at a line of FUNC that has ACCESS
+#   zeroed FUNC            the patch builds; FUNC is checked code and gets its buffer only from a _Zeroed allocator,
+#                          so the bytes the patch leaves unwritten are zeros, not old memory
+#   missed REASON          the patch builds: Safe C does not see the bug. run.sh fails while any CVE is missed here
+#                          and not missed in the reference
+#   not-ported FILE        the code is in a file that is not ported; no patch
+CVE-2026-123007 stopped not-ported src/http/v2/ngx_http_v2.c
+CVE-2026-123633 rejected not-ported src/http/v2/ngx_http_v2.c
+CVE-2026-121810 rejected not-ported src/event/quic/ngx_event_quic_streams.c
+CVE-2026-113425 rejected missed the auth_http connection keeps the session pointer (pc->data, set in an __unsafe helper) and ngx_mail_handler.c frees the session unchecked; a pool.h handle would make the bug run harmlessly but would not make this patch fail to compile
+CVE-2026-141133 zeroed zeroed ngx_get_full_name
+CVE-2026-137663 rejected missed the request free is a trusted __unsafe helper and r->main is a pointer read in 35 unported http files; the reference's handles for r->main and c->data need ngx_http_request_t changed for all of them
+CVE-2026-141132 stopped rejected 'header' is not in a pool, so nothing keeps it as long as 'next' is
+CVE-2026-141128 rejected not-ported src/event/ngx_event_openssl.c
+CVE-2026-141135 rejected not-ported src/event/quic/ngx_event_quic.c
+CVE-2026-141138 stopped bounded ngx_http_mp4_update_mdhd_atom mdhd64_atom->duration
