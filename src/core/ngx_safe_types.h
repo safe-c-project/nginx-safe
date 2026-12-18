@@ -198,6 +198,14 @@ name##_count(const ngx_list_t *l)                                             \
 }
 
 
+/* the part after part; the parts are blocks of the list's pool */
+__unsafe static inline ngx_list_part_t *_Nullable
+ngx_safe_list_next_part(const ngx_list_part_t *part)
+{
+    return part->next;
+}
+
+
 /*
  * ngx_queue_t links inside T at field. Only _insert_head and _insert_tail
  * here put a link in the queue, and they take a T *, so every link in it is

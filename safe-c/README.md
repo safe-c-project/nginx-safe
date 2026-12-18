@@ -14,12 +14,46 @@ How the port works:
   `ngx_core.h` for core headers, `ngx_http.h` for http ones, `ngx_mail.h` for the mail session.
 - `src/core/ngx_safe_c.h` defines the annotations as nothing for a compiler without `-fsafe-c`.
 - The module tables (directives, module context, the module) are plain C in `*_module_tables.h` headers marked legacy.
-- What the checker can't follow is in small `__unsafe` helpers, each with a comment saying why: nginx's variadic
-  logging, opening a file whose name and log live outside the request pool, `ngx_directio_on`, file names whose NUL
-  sits past their count, untyped `ngx_array_t` elements, conf fields found by offset, and in the mail module nginx's
-  connection, event and timer structs, which have no types file rules.
+- What the checker can't follow is in small `__unsafe` helpers, each with a comment saying why. The ones every
+  module needs (arrays, confs, logging, strings, events) are shared, in the headers below.
 - `ngx_get_full_name` copies the name's bytes and then writes the NUL; `ngx_cpystrn` stopped at a NUL inside the name
   and left the rest of the new name uninitialized.
+
+## Shared typed headers
+
+nginx's untyped idioms are typed once, in `src/core`, instead of a helper per file:
+
+- `ngx_safe_types.h`: `NGX_ARRAY_OF(name, T)` and `NGX_ARRAY_OF_PTR` (arrays, element size checked), `NGX_LIST_OF`,
+  `NGX_QUEUE_OF(name, T, link)` (the container cast, sound because only its own insert puts links in), module confs
+  (`NGX_HTTP_CONF_OF`, `NGX_MAIL_CONF_OF`, `NGX_CONF_OF` for a handler's `void *conf`), conf slots by `cmd->offset`,
+  `NGX_CLEANUP_OF` (a pool cleanup with a typed handler), and accessors for strings, logs, events and timers. Each
+  `__unsafe` body says why its cast is right.
+- `ngx_safe_log.h` and `ngx_safe_log.c`: `NGX_SAFE_LOG(level, log, err, "fmt", NGX_SAFE_STR(&s), NGX_SAFE_UINT(n))`
+  and the conf, debug and snprintf forms. Each argument carries a tag; `ngx_safe_log.c` (built with `-fsafe-c`)
+  matches each conversion to its tag at run time and formats it with the type that conversion reads, so a wrong type
+  is never read. A mismatch logs a fixed alert. `test/safe-log.sh` checks the output against `ngx_snprintf` byte for
+  byte.
+
+The build passes `src/core` with `-iquote`, so these headers are checked as the program's own code: a function in an
+`-isystem` header has no ownership contract and could not be called.
+
+`__unsafe` functions per file: ngx_file.c 36 to 13, the mp4 module 18 to 4, auth_http 42 to 26. What is left: libc
+calls with no contract, the atomic temp number, nginx's own handlers stored into event fields, the auth_http `ctx`
+ownership protocol, and fields marked `_Unchecked`.
+
+Checker gaps found on the way (no compiler change made):
+
+- A function pointer field of nginx's structs can't be stored into or called through with ownership on, whether the
+  struct is in nginx's headers (`-isystem`, so never the program's) or restated in a types file. A setter whose
+  parameter has the field's type, called with a function of this program, works (`ngx_safe_event_set_handler`).
+- A module named in a macro argument counts as outside the `__unsafe` function the macro makes; the conf macros take
+  the module's prefix and paste `_module`.
+- A local array of structs holding a pointer, brace initialized, is refused ("a pointer conversion between different
+  types"), so a log argument keeps its pointer as an address.
+- Following an `_Unchecked` field is refused outside `__unsafe`, yet an `__unsafe` function that only does that is
+  refused as unneeded; an `__unsafe { }` block works.
+- Debug logging (`ngx_log_debugN`, only in a `--with-debug` build) is not converted, and with `-DNGX_DEBUG=1` the
+  auth_http module has 8 errors.
 
 ## The auth_http module
 
@@ -53,6 +87,7 @@ safe-c/build.sh plain     # stock clang, for comparison
 safe-c/check.sh           # the Safe C check of the three files, ownership on
 safe-c/test/compare.sh    # serve every test MP4 at several ranges from both builds and compare the bytes
 safe-c/test/mail.sh       # POP3 and SMTP logins through auth_http on both builds (or: mail.sh asan), compared byte for byte
+safe-c/test/safe-log.sh   # the typed log formatter against ngx_snprintf, byte for byte
 ```
 
 `SAFE_C_FLAGS="-mllvm -safe-c-ownership=false"` turns ownership checking off for either script. That is a reduced
