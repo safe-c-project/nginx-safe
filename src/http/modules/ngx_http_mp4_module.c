@@ -197,18 +197,14 @@ typedef struct {
  * Safe C: buffer_pos is null until the first ngx_http_mp4_read(), and every
  * atom handler runs after one. A null here would also fail the bounds check.
  */
-static ngx_inline u_char *__bidi_indexable
+static ngx_inline u_char *__bidi_indexable _In_pool_of(mp4)
 ngx_http_mp4_buffer_pos(const ngx_http_mp4_file_t *mp4)
 {
-    u_char  *p;
-
-    p = mp4->buffer_pos;
-
-    if (p == NULL) {
+    if (mp4->buffer_pos == NULL) {
         __builtin_trap();
     }
 
-    return p;
+    return mp4->buffer_pos;
 }
 
 
@@ -306,26 +302,26 @@ static ngx_int_t ngx_http_mp4_read_mvhd_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
 static ngx_int_t ngx_http_mp4_read_trak_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static void ngx_http_mp4_update_trak_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
+static void ngx_http_mp4_update_trak_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
 static ngx_int_t ngx_http_mp4_read_cmov_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
 static ngx_int_t ngx_http_mp4_read_tkhd_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
 static ngx_int_t ngx_http_mp4_read_mdia_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static void ngx_http_mp4_update_mdia_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
+static void ngx_http_mp4_update_mdia_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
 static ngx_int_t ngx_http_mp4_read_mdhd_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static void ngx_http_mp4_update_mdhd_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
+static void ngx_http_mp4_update_mdhd_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
 static ngx_int_t ngx_http_mp4_read_hdlr_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
 static ngx_int_t ngx_http_mp4_read_minf_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static void ngx_http_mp4_update_minf_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
+static void ngx_http_mp4_update_minf_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
 static ngx_int_t ngx_http_mp4_read_dinf_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
 static ngx_int_t ngx_http_mp4_read_vmhd_atom(ngx_http_mp4_file_t *mp4,
@@ -334,54 +330,55 @@ static ngx_int_t ngx_http_mp4_read_smhd_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
 static ngx_int_t ngx_http_mp4_read_stbl_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static void ngx_http_mp4_update_edts_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
-static void ngx_http_mp4_update_stbl_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
+static void ngx_http_mp4_update_edts_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
+static void ngx_http_mp4_update_stbl_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
 static ngx_int_t ngx_http_mp4_read_stsd_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
 static ngx_int_t ngx_http_mp4_read_stts_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static ngx_int_t ngx_http_mp4_update_stts_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
-static ngx_int_t ngx_http_mp4_crop_stts_data(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, ngx_uint_t start);
-static ngx_int_t ngx_http_mp4_seek_key_frame(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, uint32_t start_sample, uint32_t *key_prefix);
+static ngx_int_t ngx_http_mp4_update_stts_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
+static ngx_int_t ngx_http_mp4_crop_stts_data(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, ngx_uint_t start);
+static ngx_int_t ngx_http_mp4_seek_key_frame(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, uint32_t start_sample,
+    uint32_t *key_prefix);
 static ngx_int_t ngx_http_mp4_read_stss_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static ngx_int_t ngx_http_mp4_update_stss_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
-static void ngx_http_mp4_crop_stss_data(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, ngx_uint_t start);
+static ngx_int_t ngx_http_mp4_update_stss_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
+static void ngx_http_mp4_crop_stss_data(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, ngx_uint_t start);
 static ngx_int_t ngx_http_mp4_read_ctts_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static void ngx_http_mp4_update_ctts_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
-static void ngx_http_mp4_crop_ctts_data(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, ngx_uint_t start);
+static void ngx_http_mp4_update_ctts_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
+static void ngx_http_mp4_crop_ctts_data(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, ngx_uint_t start);
 static ngx_int_t ngx_http_mp4_read_stsc_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static ngx_int_t ngx_http_mp4_update_stsc_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
-static ngx_int_t ngx_http_mp4_crop_stsc_data(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, ngx_uint_t start);
+static ngx_int_t ngx_http_mp4_update_stsc_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
+static ngx_int_t ngx_http_mp4_crop_stsc_data(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, ngx_uint_t start);
 static ngx_int_t ngx_http_mp4_read_stsz_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static ngx_int_t ngx_http_mp4_update_stsz_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
+static ngx_int_t ngx_http_mp4_update_stsz_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
 static ngx_int_t ngx_http_mp4_read_stco_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static ngx_int_t ngx_http_mp4_update_stco_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
-static void ngx_http_mp4_adjust_stco_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, int32_t adjustment);
+static ngx_int_t ngx_http_mp4_update_stco_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
+static void ngx_http_mp4_adjust_stco_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, int32_t adjustment);
 static ngx_int_t ngx_http_mp4_read_co64_atom(ngx_http_mp4_file_t *mp4,
     uint64_t atom_data_size);
-static ngx_int_t ngx_http_mp4_update_co64_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak);
-static void ngx_http_mp4_adjust_co64_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, off_t adjustment);
+static ngx_int_t ngx_http_mp4_update_co64_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak);
+static void ngx_http_mp4_adjust_co64_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, off_t adjustment);
 
 __unsafe static char *_Nullable ngx_http_mp4(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 static void *_Nullable ngx_http_mp4_create_conf(ngx_conf_t *cf);
@@ -519,7 +516,7 @@ typedef enum {
 #endif
 
 __unsafe static void
-ngx_http_mp4_log_name(ngx_http_mp4_file_t *mp4, ngx_http_mp4_msg_e msg)
+ngx_http_mp4_log_name(const ngx_http_mp4_file_t *mp4, ngx_http_mp4_msg_e msg)
 {
     static const char *const  fmt[NGX_HTTP_MP4_NMSG] = {
         [NGX_HTTP_MP4_MSG_NO_TRAK] =
@@ -647,7 +644,7 @@ ngx_http_mp4_log_name(ngx_http_mp4_file_t *mp4, ngx_http_mp4_msg_e msg)
 
 
 __unsafe static void
-ngx_http_mp4_log_name_size(ngx_http_mp4_file_t *mp4,
+ngx_http_mp4_log_name_size(const ngx_http_mp4_file_t *mp4,
     ngx_http_mp4_size_msg_e msg, uint64_t size)
 {
     static const char *const  fmt[NGX_HTTP_MP4_NSIZE_MSG] = {
@@ -672,7 +669,7 @@ ngx_http_mp4_log_name_size(ngx_http_mp4_file_t *mp4,
 
 
 __unsafe static void
-ngx_http_mp4_log_stsc_time(ngx_http_mp4_file_t *mp4, ngx_uint_t start)
+ngx_http_mp4_log_stsc_time(const ngx_http_mp4_file_t *mp4, ngx_uint_t start)
 {
     ngx_log_error(NGX_LOG_ERR, mp4->file->log, 0,
                   "%s time is out mp4 stsc chunks in \"%s\"",
@@ -681,7 +678,7 @@ ngx_http_mp4_log_stsc_time(ngx_http_mp4_file_t *mp4, ngx_uint_t start)
 
 
 __unsafe static void
-ngx_http_mp4_log_short_read(ngx_http_mp4_file_t *mp4, ssize_t n)
+ngx_http_mp4_log_short_read(const ngx_http_mp4_file_t *mp4, ssize_t n)
 {
     ngx_log_error(NGX_LOG_CRIT, mp4->file->log, 0,
                   ngx_read_file_n " read only %z of %z from \"%s\"",
@@ -714,7 +711,7 @@ ngx_http_mp4_trak_push(ngx_http_mp4_file_t *mp4)
 }
 
 
-__unsafe static ngx_http_mp4_trak_t *
+__unsafe static ngx_http_mp4_trak_t *_In_pool_of(mp4)
 ngx_http_mp4_trak_at(const ngx_http_mp4_file_t *mp4, ngx_uint_t i)
 {
     if (i >= mp4->trak.nelts) {
@@ -1796,7 +1793,8 @@ ngx_http_mp4_read_mvhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 static ngx_int_t
 ngx_http_mp4_read_trak_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 {
-    u_char               *atom_header, *atom_end;
+    u_char               *atom_header;
+    size_t                atom_end;
     off_t                 atom_file_end;
     ngx_int_t             rc;
     ngx_buf_t            *atom;
@@ -1824,7 +1822,13 @@ ngx_http_mp4_read_trak_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
     trak->out[NGX_HTTP_MP4_TRAK_ATOM].buf = atom;
 
-    atom_end = mp4->buffer_pos + (size_t) atom_data_size;
+    /*
+     * Safe C: an offset from buffer_start, not a pointer: the call below may
+     * change what mp4 holds. buffer_start is set once, so the result is the
+     * same.
+     */
+    atom_end = ngx_http_mp4_buffer_pos(mp4) - mp4->buffer_start
+               + (size_t) atom_data_size;
     atom_file_end = mp4->offset + atom_data_size;
 
     rc = ngx_http_mp4_read_atom(mp4, ngx_http_mp4_trak_atoms, atom_data_size);
@@ -1834,9 +1838,11 @@ ngx_http_mp4_read_trak_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
     if (rc == NGX_DECLINED) {
         /* skip this trak */
+        /* Safe C: read again, as above; the trak atoms push no trak */
+        trak = ngx_mp4_last_trak(mp4);
         ngx_memzero(trak, sizeof(ngx_http_mp4_trak_t));
         mp4->trak.nelts--;
-        mp4->buffer_pos = atom_end;
+        mp4->buffer_pos = mp4->buffer_start + atom_end;
         mp4->offset = atom_file_end;
         return NGX_OK;
     }
@@ -1846,8 +1852,8 @@ ngx_http_mp4_read_trak_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static void
-ngx_http_mp4_update_trak_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_trak_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     ngx_buf_t  *atom;
 
@@ -2037,8 +2043,8 @@ ngx_http_mp4_read_mdia_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static void
-ngx_http_mp4_update_mdia_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_mdia_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     ngx_buf_t  *atom;
 
@@ -2171,8 +2177,8 @@ ngx_http_mp4_read_mdhd_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static void
-ngx_http_mp4_update_mdhd_atom(ngx_http_mp4_file_t *mp4,
-            ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_mdhd_atom(const ngx_http_mp4_file_t *mp4,
+            ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     ngx_buf_t              *atom;
     ngx_mp4_mdhd_atom_t    *mdhd_atom;
@@ -2264,8 +2270,8 @@ ngx_http_mp4_read_minf_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static void
-ngx_http_mp4_update_minf_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_minf_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     ngx_buf_t  *atom;
 
@@ -2421,8 +2427,8 @@ ngx_http_mp4_read_stbl_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static void
-ngx_http_mp4_update_edts_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_edts_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     ngx_buf_t            *atom;
     ngx_mp4_elst_atom_t  *elst_atom;
@@ -2474,8 +2480,8 @@ ngx_http_mp4_update_edts_atom(ngx_http_mp4_file_t *mp4,
 
 
 static void
-ngx_http_mp4_update_stbl_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_stbl_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     ngx_buf_t  *atom;
 
@@ -2628,8 +2634,8 @@ ngx_http_mp4_read_stts_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static ngx_int_t
-ngx_http_mp4_update_stts_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_stts_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     size_t                atom_size;
     ngx_buf_t            *atom, *data;
@@ -2678,8 +2684,8 @@ ngx_http_mp4_update_stts_atom(ngx_http_mp4_file_t *mp4,
 
 
 static ngx_int_t
-ngx_http_mp4_crop_stts_data(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, ngx_uint_t start)
+ngx_http_mp4_crop_stts_data(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, ngx_uint_t start)
 {
     uint32_t               count, duration, rest, key_prefix;
     uint64_t               start_time;
@@ -2805,7 +2811,8 @@ found:
 
 
 static ngx_int_t
-ngx_http_mp4_seek_key_frame(ngx_http_mp4_file_t *mp4, ngx_http_mp4_trak_t *trak,
+ngx_http_mp4_seek_key_frame(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak,
     uint32_t start_sample, uint32_t *key_prefix)
 {
     uint32_t              sample;
@@ -2930,8 +2937,8 @@ ngx_http_mp4_read_stss_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static ngx_int_t
-ngx_http_mp4_update_stss_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_stss_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     size_t                     atom_size;
     uint32_t                   sample, start_sample;
@@ -2995,8 +3002,8 @@ ngx_http_mp4_update_stss_atom(ngx_http_mp4_file_t *mp4,
 
 
 static void
-ngx_http_mp4_crop_stss_data(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, ngx_uint_t start)
+ngx_http_mp4_crop_stss_data(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, ngx_uint_t start)
 {
     uint32_t     sample, start_sample;
     ngx_mp4_uint32_t  *entry, *end;
@@ -3144,8 +3151,8 @@ ngx_http_mp4_read_ctts_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static void
-ngx_http_mp4_update_ctts_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_ctts_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     size_t                atom_size;
     ngx_buf_t            *atom, *data;
@@ -3197,8 +3204,8 @@ ngx_http_mp4_update_ctts_atom(ngx_http_mp4_file_t *mp4,
 
 
 static void
-ngx_http_mp4_crop_ctts_data(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, ngx_uint_t start)
+ngx_http_mp4_crop_ctts_data(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, ngx_uint_t start)
 {
     uint32_t               count, start_sample, rest;
     ngx_buf_t             *data;
@@ -3350,8 +3357,8 @@ ngx_http_mp4_read_stsc_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static ngx_int_t
-ngx_http_mp4_update_stsc_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_stsc_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     size_t                 atom_size;
     uint32_t               chunk;
@@ -3423,8 +3430,8 @@ ngx_http_mp4_update_stsc_atom(ngx_http_mp4_file_t *mp4,
 
 
 static ngx_int_t
-ngx_http_mp4_crop_stsc_data(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, ngx_uint_t start)
+ngx_http_mp4_crop_stsc_data(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, ngx_uint_t start)
 {
     uint64_t               n;
     uint32_t               start_sample, chunk, samples, id, next_chunk,
@@ -3731,8 +3738,8 @@ ngx_http_mp4_read_stsz_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static ngx_int_t
-ngx_http_mp4_update_stsz_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_stsz_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     size_t                atom_size;
     uint32_t              entries;
@@ -3903,8 +3910,8 @@ ngx_http_mp4_read_stco_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static ngx_int_t
-ngx_http_mp4_update_stco_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_stco_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     size_t                atom_size;
     uint32_t              entries;
@@ -4012,8 +4019,8 @@ ngx_http_mp4_update_stco_atom(ngx_http_mp4_file_t *mp4,
 
 
 static void
-ngx_http_mp4_adjust_stco_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, int32_t adjustment)
+ngx_http_mp4_adjust_stco_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, int32_t adjustment)
 {
     uint32_t           offset;
     ngx_mp4_uint32_t  *entry, *end;
@@ -4120,8 +4127,8 @@ ngx_http_mp4_read_co64_atom(ngx_http_mp4_file_t *mp4, uint64_t atom_data_size)
 
 
 static ngx_int_t
-ngx_http_mp4_update_co64_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak)
+ngx_http_mp4_update_co64_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak)
 {
     size_t                atom_size;
     uint64_t              entries, chunk_offset, samples_size;
@@ -4224,8 +4231,8 @@ ngx_http_mp4_update_co64_atom(ngx_http_mp4_file_t *mp4,
 
 
 static void
-ngx_http_mp4_adjust_co64_atom(ngx_http_mp4_file_t *mp4,
-    ngx_http_mp4_trak_t *trak, off_t adjustment)
+ngx_http_mp4_adjust_co64_atom(const ngx_http_mp4_file_t *mp4,
+    ngx_http_mp4_trak_t *_In_pool_of(mp4) trak, off_t adjustment)
 {
     uint64_t           offset;
     ngx_mp4_uint64_t  *entry, *end;
