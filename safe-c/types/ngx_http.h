@@ -339,6 +339,9 @@ struct ngx_conf_s {
 void ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
     const char *fmt, ...);
 ngx_int_t ngx_http_discard_request_body(ngx_http_request_t *r);
+/* name->data is set to a block of r->pool, and the result is null or points into it */
+u_char *_Nullable ngx_http_map_uri_to_path(ngx_http_request_t *r, ngx_str_t *name,
+    size_t *root_length, size_t reserved);
 
 void *_Nullable _In_pool ngx_palloc(ngx_pool_t *pool, size_t size) __attribute__((malloc, alloc_size(2)));
 void *_Nullable _In_pool ngx_pnalloc(ngx_pool_t *pool, size_t size) __attribute__((malloc, alloc_size(2)));
