@@ -1,0 +1,583 @@
+/*
+ * Typed forms of nginx's untyped idioms, for files built with -fsafe-c.
+ *
+ * nginx keeps array elements, module confs, cleanup data and event data as
+ * void * and finds a queue's element by subtracting an offset. Checked code
+ * cannot follow those casts, so each one is done here, once per element type,
+ * in a small __unsafe function whose comment says why the cast is right; the
+ * code that calls them stays checked. With a plain compiler the annotations
+ * are empty (ngx_safe_c.h) and these are ordinary inline functions.
+ *
+ * Include it with quotes, after ngx_core.h (and ngx_http.h or ngx_mail.h for
+ * those parts): the safe build passes src/core with -iquote, so this header is
+ * checked as the program's own code rather than trusted as a library's, and
+ * its functions carry their signatures' rules to the callers.
+ *
+ * The NGX_*_OF macros make the functions for one type; use each once per file,
+ * at file scope.
+ */
+
+#ifndef _NGX_SAFE_TYPES_H_INCLUDED_
+#define _NGX_SAFE_TYPES_H_INCLUDED_
+
+
+#include <ngx_config.h>
+#include <ngx_core.h>
+#include <ngx_safe_c.h>
+
+
+/* the made functions may go unused in a file; they are static */
+#define NGX_SAFE_FN  static inline __attribute__((unused))
+
+#ifdef __SAFE_C__
+/* with ownership checking off some bodies need nothing unsafe */
+#define NGX_SAFE_BEGIN                                                        \
+    _Pragma("clang diagnostic push")                                          \
+    _Pragma("clang diagnostic ignored \"-Wunused-unsafe\"")
+#define NGX_SAFE_END  _Pragma("clang diagnostic pop")
+#else
+#define NGX_SAFE_BEGIN
+#define NGX_SAFE_END
+#endif
+
+
+NGX_SAFE_BEGIN
+
+
+/*
+ * ngx_array_t of T. The array was made with size == sizeof(T) (by _create or
+ * _init here, or by nginx for a known element type), which _at and _push
+ * check, so an elts pointer read as T is T. i is checked against nelts.
+ */
+#define NGX_ARRAY_OF(name, T)                                                 \
+                                                                              \
+__unsafe NGX_SAFE_FN ngx_array_t *_Nullable _In_pool __attribute__((malloc))  \
+name##_create(ngx_pool_t *pool, ngx_uint_t n)                                 \
+{                                                                             \
+    return ngx_array_create(pool, n, sizeof(T));                              \
+}                                                                             \
+                                                                              \
+__unsafe NGX_SAFE_FN ngx_int_t                                                \
+name##_init(ngx_array_t *a, ngx_pool_t *pool, ngx_uint_t n)                   \
+{                                                                             \
+    return ngx_array_init(a, pool, n, sizeof(T));                             \
+}                                                                             \
+                                                                              \
+__unsafe NGX_SAFE_FN T *_In_pool_of(a)                                        \
+name##_at(const ngx_array_t *a, ngx_uint_t i)                                 \
+{                                                                             \
+    if (i >= a->nelts || a->size != sizeof(T)) {                              \
+        ngx_abort();                                                          \
+    }                                                                         \
+                                                                              \
+    return __unsafe_forge_single(T *,                                         \
+               &((T *__unsafe_indexable) a->elts)[i]);                        \
+}                                                                             \
+                                                                              \
+__unsafe NGX_SAFE_FN T *_Nullable _In_pool_of(a)                              \
+name##_push(ngx_array_t *a)                                                   \
+{                                                                             \
+    if (a->size != sizeof(T)) {                                               \
+        ngx_abort();                                                          \
+    }                                                                         \
+                                                                              \
+    return __unsafe_forge_single(T *, ngx_array_push(a));                     \
+}                                                                             \
+                                                                              \
+/* all nelts elements, for a loop */                                          \
+__unsafe NGX_SAFE_FN T *__bidi_indexable                                      \
+name##_elts(const ngx_array_t *a)                                             \
+{                                                                             \
+    if (a->size != sizeof(T)) {                                               \
+        ngx_abort();                                                          \
+    }                                                                         \
+                                                                              \
+    return __unsafe_forge_bidi_indexable(T *, a->elts, a->nelts * sizeof(T)); \
+}
+
+
+/*
+ * ngx_array_t of pointers to T, read and written by value: a T ** would be a
+ * pointer to a pointer, which the ownership rules do not follow. Each pointer
+ * stored lives at least as long as the array (nginx's arrays of pointers hold
+ * configuration blocks of the pool that holds the array).
+ */
+#define NGX_ARRAY_OF_PTR(name, T)                                             \
+                                                                              \
+__unsafe NGX_SAFE_FN T *                                                      \
+name##_get(const ngx_array_t *a, ngx_uint_t i)                                \
+{                                                                             \
+    if (i >= a->nelts || a->size != sizeof(T *)) {                            \
+        ngx_abort();                                                          \
+    }                                                                         \
+                                                                              \
+    return ((T **__unsafe_indexable) a->elts)[i];                             \
+}                                                                             \
+                                                                              \
+__unsafe NGX_SAFE_FN ngx_int_t                                                \
+name##_append(ngx_array_t *a, T *p)                                           \
+{                                                                             \
+    T *__single *slot;                                                        \
+                                                                              \
+    if (a->size != sizeof(T *)) {                                             \
+        ngx_abort();                                                          \
+    }                                                                         \
+                                                                              \
+    slot = __unsafe_forge_single(T **, ngx_array_push(a));                    \
+    if (slot == NULL) {                                                       \
+        return NGX_ERROR;                                                     \
+    }                                                                         \
+                                                                              \
+    *slot = p;                                                                \
+                                                                              \
+    return NGX_OK;                                                            \
+}
+
+
+/*
+ * ngx_list_t of T, made with size == sizeof(T); a part's elts hold its nelts
+ * elements of T
+ */
+#define NGX_LIST_OF(name, T)                                                  \
+                                                                              \
+__unsafe NGX_SAFE_FN ngx_list_t *_Nullable                                    \
+name##_create(ngx_pool_t *pool, ngx_uint_t n)                                 \
+{                                                                             \
+    return ngx_list_create(pool, n, sizeof(T));                               \
+}                                                                             \
+                                                                              \
+__unsafe NGX_SAFE_FN ngx_int_t                                                \
+name##_init(ngx_list_t *l, ngx_pool_t *pool, ngx_uint_t n)                    \
+{                                                                             \
+    return ngx_list_init(l, pool, n, sizeof(T));                              \
+}                                                                             \
+                                                                              \
+__unsafe NGX_SAFE_FN T *_Nullable                                             \
+name##_push(ngx_list_t *l)                                                    \
+{                                                                             \
+    if (l->size != sizeof(T)) {                                               \
+        ngx_abort();                                                          \
+    }                                                                         \
+                                                                              \
+    return __unsafe_forge_single(T *, ngx_list_push(l));                      \
+}                                                                             \
+                                                                              \
+/* the elements of one part; walk the parts with part->next */                \
+__unsafe NGX_SAFE_FN T *__bidi_indexable                                      \
+name##_part_elts(const ngx_list_t *l, const ngx_list_part_t *part)            \
+{                                                                             \
+    if (l->size != sizeof(T)) {                                               \
+        ngx_abort();                                                          \
+    }                                                                         \
+                                                                              \
+    return __unsafe_forge_bidi_indexable(T *, part->elts,                     \
+                                         part->nelts * sizeof(T));            \
+}                                                                             \
+                                                                              \
+__unsafe NGX_SAFE_FN ngx_uint_t                                               \
+name##_count(const ngx_list_t *l)                                             \
+{                                                                             \
+    ngx_uint_t              n;                                                \
+    const ngx_list_part_t  *part;                                             \
+                                                                              \
+    n = 0;                                                                    \
+                                                                              \
+    for (part = &l->part; part; part = part->next) {                          \
+        n += part->nelts;                                                     \
+    }                                                                         \
+                                                                              \
+    return n;                                                                 \
+}
+
+
+/*
+ * ngx_queue_t links inside T at field. Only _insert_head and _insert_tail
+ * here put a link in the queue, and they take a T *, so every link in it is
+ * the field of a T and stepping back by offsetof finds that T.
+ */
+#define NGX_QUEUE_OF(name, T, field)                                          \
+                                                                              \
+__unsafe NGX_SAFE_FN T *                                                      \
+name##_data(ngx_queue_t *q)                                                   \
+{                                                                             \
+    return __unsafe_forge_single(T *,                                         \
+        (T *) ((u_char *__unsafe_indexable) q - offsetof(T, field)));         \
+}                                                                             \
+                                                                              \
+__unsafe NGX_SAFE_FN void                                                     \
+name##_insert_head(ngx_queue_t *h, T *x)                                      \
+{                                                                             \
+    ngx_queue_insert_head(h, &x->field);                                      \
+}                                                                             \
+                                                                              \
+__unsafe NGX_SAFE_FN void                                                     \
+name##_insert_tail(ngx_queue_t *h, T *x)                                      \
+{                                                                             \
+    ngx_queue_insert_tail(h, &x->field);                                      \
+}                                                                             \
+                                                                              \
+__unsafe NGX_SAFE_FN void                                                     \
+name##_remove(T *x)                                                           \
+{                                                                             \
+    ngx_queue_remove(&x->field);                                              \
+}                                                                             \
+                                                                              \
+/* null when the queue is empty */                                            \
+__unsafe NGX_SAFE_FN T *_Nullable                                             \
+name##_first(ngx_queue_t *h)                                                  \
+{                                                                             \
+    if (ngx_queue_empty(h)) {                                                 \
+        return NULL;                                                          \
+    }                                                                         \
+                                                                              \
+    return name##_data(ngx_queue_head(h));                                    \
+}                                                                             \
+                                                                              \
+/* null after the last */                                                     \
+__unsafe NGX_SAFE_FN T *_Nullable                                             \
+name##_next(ngx_queue_t *h, T *x)                                             \
+{                                                                             \
+    ngx_queue_t  *q;                                                          \
+                                                                              \
+    q = ngx_queue_next(&x->field);                                            \
+                                                                              \
+    return q == ngx_queue_sentinel(h) ? NULL : name##_data(q);                \
+}
+
+
+/*
+ * A directive handler's or a conf merge's void *conf: nginx passes each
+ * module's handlers only that module's own conf block, made by its create
+ * handler, so it is a T. _to_void is the create handler's result.
+ */
+#define NGX_CONF_OF(name, T)                                                  \
+                                                                              \
+__unsafe NGX_SAFE_FN T *                                                      \
+name(void *conf)                                                              \
+{                                                                             \
+    return conf;                                                              \
+}                                                                             \
+                                                                              \
+NGX_SAFE_FN void *                                                            \
+name##_to_void(T *conf)                                                       \
+{                                                                             \
+    return conf;                                                              \
+}
+
+
+/*
+ * The field a directive sets, at cmd->offset in the module's conf block:
+ * the offset is offsetof() of a field of type T in the module's own command
+ * table, and conf is that module's conf (as above).
+ */
+#define NGX_CONF_SLOT_OF(name, T)                                             \
+                                                                              \
+__unsafe NGX_SAFE_FN T *                                                      \
+name(void *conf, ngx_command_t *cmd)                                          \
+{                                                                             \
+    return __unsafe_forge_single(T *,                                         \
+               (char *__unsafe_indexable) conf + cmd->offset);                \
+}
+
+
+/* the same for a field that is a pointer, read and set by value */
+#define NGX_CONF_SLOT_PTR_OF(name, T)                                         \
+                                                                              \
+__unsafe NGX_SAFE_FN T *_Nullable                                             \
+name##_get(void *conf, ngx_command_t *cmd)                                    \
+{                                                                             \
+    return *__unsafe_forge_single(T *__single *,                              \
+                (char *__unsafe_indexable) conf + cmd->offset);               \
+}                                                                             \
+                                                                              \
+__unsafe NGX_SAFE_FN void                                                     \
+name##_set(void *conf, ngx_command_t *cmd, T *_Nullable p)                    \
+{                                                                             \
+    *__unsafe_forge_single(T *__single *,                                     \
+         (char *__unsafe_indexable) conf + cmd->offset) = p;                  \
+}
+
+
+/*
+ * A pool cleanup with a typed handler: _add allocates a T in the pool for the
+ * cleanup's data and sets a handler that passes that data back as T, so the
+ * void * nginx keeps is always this T. fn is void fn(T *).
+ */
+#define NGX_CLEANUP_OF(name, T, fn)                                           \
+                                                                              \
+__unsafe static void                                                          \
+name##_run(void *data)                                                        \
+{                                                                             \
+    fn((T *) data);                                                           \
+}                                                                             \
+                                                                              \
+__unsafe NGX_SAFE_FN T *_Nullable _In_pool_of(pool)                           \
+name##_add(ngx_pool_t *pool)                                                  \
+{                                                                             \
+    ngx_pool_cleanup_t  *cln;                                                 \
+                                                                              \
+    cln = ngx_pool_cleanup_add(pool, sizeof(T));                              \
+    if (cln == NULL) {                                                        \
+        return NULL;                                                          \
+    }                                                                         \
+                                                                              \
+    cln->handler = name##_run;                                                \
+                                                                              \
+    return cln->data;                                                         \
+}
+
+
+/*
+ * nginx's own file cleanups (ngx_pool_cleanup_file closes fd, and
+ * ngx_pool_delete_file also deletes name) take an ngx_pool_cleanup_file_t.
+ * cln was made by ngx_pool_cleanup_add(pool, sizeof(ngx_pool_cleanup_file_t)),
+ * so its data is one; name is a block of the same pool, which runs its
+ * cleanups before it frees its blocks.
+ */
+__unsafe static inline void
+ngx_safe_cleanup_file(ngx_pool_cleanup_t *cln, ngx_uint_t delete_file,
+    ngx_fd_t fd, u_char *name, ngx_log_t *log)
+{
+    ngx_pool_cleanup_file_t  *clnf;
+
+    cln->handler = delete_file ? ngx_pool_delete_file : ngx_pool_cleanup_file;
+    clnf = __unsafe_forge_single(ngx_pool_cleanup_file_t *, cln->data);
+
+    clnf->fd = fd;
+    clnf->name = name;
+    clnf->log = log;
+}
+
+
+/*
+ * Strings.
+ *
+ * nginx keeps a NUL after the len bytes of the names it builds (each is
+ * allocated len + 1) and of configuration words; the count of ngx_str_t stops
+ * before it. ngx_safe_cstr is that terminated view, for a name built so.
+ */
+__unsafe static inline const char *__null_terminated
+ngx_safe_cstr(const u_char *p)
+{
+    return __unsafe_forge_null_terminated(const char *, p);
+}
+
+
+/* the same name as bytes up to and including its NUL, to cut it in place */
+__unsafe static inline u_char *__bidi_indexable
+ngx_safe_cstr_bytes(u_char *p)
+{
+    return __unsafe_forge_bidi_indexable(u_char *, p, ngx_strlen(p) + 1);
+}
+
+
+/*
+ * ngx_str_t has no pool mark, so storing a pool block in one is not followed:
+ * data must be a block of the pool that holds s (or of one that outlives it),
+ * or a string literal. Every caller says which.
+ */
+__unsafe static inline void
+ngx_safe_str_set(ngx_str_t *s, u_char *__counted_by(len) data, size_t len)
+{
+    s->len = len;
+    s->data = data;
+}
+
+
+/* data is counted by len, so both are stored; shrinking keeps the pointer, so
+   nothing moves. A longer len is ignored. */
+__unsafe static inline void
+ngx_safe_str_shrink(ngx_str_t *s, size_t len)
+{
+    if (len <= s->len) {
+        s->len = len;
+        s->data = s->data;
+    }
+}
+
+
+/*
+ * A static ngx_str_t: ngx_string("x") in an initializer is a const literal
+ * stored in a u_char *, which is refused; the bytes are a static array here.
+ */
+#define NGX_SAFE_STATIC_STR(name, text)                                       \
+    static u_char  name##_bytes[] = text;                                     \
+    static ngx_str_t  name = { sizeof(text) - 1, name##_bytes }
+
+
+/*
+ * Conf handler results: NGX_CONF_OK is null, NGX_CONF_ERROR is (void *) -1
+ * (not a pointer to anything), and a message is a string literal. nginx only
+ * compares the first two and reads the third.
+ */
+__unsafe static inline char *_Static
+ngx_safe_conf_error(void)
+{
+    return __unsafe_forge_single(char *, NGX_CONF_ERROR);
+}
+
+
+__unsafe static inline char *_Static
+ngx_safe_conf_msg(const char *_Static msg)
+{
+    return __unsafe_forge_single(char *, msg);
+}
+
+
+/*
+ * Logs. A pool's, a cycle's and a connection's log live as long as they do;
+ * log->action is char * but only read.
+ */
+__unsafe static inline ngx_log_t *
+ngx_safe_pool_log(ngx_pool_t *pool)
+{
+    return pool->log;
+}
+
+
+__unsafe static inline ngx_log_t *
+ngx_safe_cycle_log(ngx_cycle_t *cycle)
+{
+    return cycle->log;
+}
+
+
+__unsafe static inline ngx_log_t *
+ngx_safe_connection_log(ngx_connection_t *c)
+{
+    return c->log;
+}
+
+
+__unsafe static inline void
+ngx_safe_log_set_action(ngx_log_t *log, const char *_Static action)
+{
+    log->action = __unsafe_forge_single(char *, action);
+}
+
+
+/*
+ * Events and connections. A connection's read and write events have the
+ * connection as their data (ngx_get_connection sets it); only those events
+ * are passed to ngx_safe_event_connection. A connection's data is whatever
+ * the module that owns the connection put there: NGX_CONNECTION_DATA_OF names
+ * that type, for that module's handlers.
+ */
+#ifdef _NGX_EVENT_H_INCLUDED_
+__unsafe static inline ngx_connection_t *
+ngx_safe_event_connection(ngx_event_t *ev)
+{
+    return ev->data;
+}
+#endif
+
+
+__unsafe static inline ngx_pool_t *
+ngx_safe_connection_pool(ngx_connection_t *c)
+{
+    return c->pool;
+}
+
+
+#define NGX_CONNECTION_DATA_OF(name, T)                                       \
+                                                                              \
+__unsafe NGX_SAFE_FN T *                                                      \
+name(ngx_connection_t *c)                                                     \
+{                                                                             \
+    return c->data;                                                           \
+}                                                                             \
+                                                                              \
+__unsafe NGX_SAFE_FN void                                                     \
+name##_set(ngx_connection_t *c, T *data)                                      \
+{                                                                             \
+    c->data = data;                                                           \
+}
+
+
+/*
+ * Module confs. r->main_conf, srv_conf and loc_conf (and a mail session's)
+ * are void * arrays indexed by each module's ctx_index, holding the module's
+ * own conf struct, T; at configuration time the same arrays are in cf->ctx.
+ */
+#ifdef _NGX_HTTP_H_INCLUDED_
+
+#define NGX_HTTP_CONF_OF(name, T, module, kind)                               \
+                                                                              \
+__unsafe NGX_SAFE_FN T *                                                      \
+name(ngx_http_request_t *r)                                                   \
+{                                                                             \
+    return ((void **__unsafe_indexable) r->kind##_conf)                       \
+               [(module).ctx_index];                                          \
+}                                                                             \
+                                                                              \
+__unsafe NGX_SAFE_FN T *                                                      \
+name##_cf(ngx_conf_t *cf)                                                     \
+{                                                                             \
+    return ((void **__unsafe_indexable)                                       \
+               ((ngx_http_conf_ctx_t *) cf->ctx)->kind##_conf)                \
+               [(module).ctx_index];                                          \
+}
+
+
+/* the request's connection, and its log, live as long as the request */
+__unsafe static inline ngx_log_t *
+ngx_safe_request_log(ngx_http_request_t *r)
+{
+    return r->connection->log;
+}
+
+#endif
+
+
+#ifdef _NGX_MAIL_H_INCLUDED_
+
+#define NGX_MAIL_CONF_OF(name, T, module, kind)                               \
+                                                                              \
+__unsafe NGX_SAFE_FN T *                                                      \
+name(ngx_mail_session_t *s)                                                   \
+{                                                                             \
+    return ((void **__unsafe_indexable) s->kind##_conf)                       \
+               [(module).ctx_index];                                          \
+}                                                                             \
+                                                                              \
+__unsafe NGX_SAFE_FN T *                                                      \
+name##_cf(ngx_conf_t *cf)                                                     \
+{                                                                             \
+    return ((void **__unsafe_indexable)                                       \
+               ((ngx_mail_conf_ctx_t *) cf->ctx)->kind##_conf)                \
+               [(module).ctx_index];                                          \
+}
+
+
+/* a mail connection's data is its session (ngx_mail_init_connection) */
+NGX_CONNECTION_DATA_OF(ngx_safe_mail_session, ngx_mail_session_t)
+
+#endif
+
+
+/* the arrays nginx keeps of its own types */
+NGX_ARRAY_OF(ngx_safe_str_array, ngx_str_t)
+NGX_ARRAY_OF(ngx_safe_table_elt_array, ngx_table_elt_t)
+NGX_ARRAY_OF(ngx_safe_keyval_array, ngx_keyval_t)
+
+
+/* a directive's words: cf->args is an array of ngx_str_t */
+static inline ngx_str_t *__bidi_indexable
+ngx_safe_conf_args(ngx_conf_t *cf)
+{
+    return ngx_safe_str_array_elts(cf->args);
+}
+
+
+/* the slots nginx's own ngx_conf_set_*_slot set */
+NGX_CONF_SLOT_OF(ngx_safe_conf_uint, ngx_uint_t)
+NGX_CONF_SLOT_OF(ngx_safe_conf_flag, ngx_flag_t)
+NGX_CONF_SLOT_OF(ngx_safe_conf_size, size_t)
+NGX_CONF_SLOT_OF(ngx_safe_conf_msec, ngx_msec_t)
+NGX_CONF_SLOT_OF(ngx_safe_conf_str, ngx_str_t)
+
+
+NGX_SAFE_END
+
+
+#endif /* _NGX_SAFE_TYPES_H_INCLUDED_ */

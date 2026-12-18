@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build one nginx variant into objs-<variant>: plain | asan | safe.
-# Only safe differs in three rules: ngx_file.c, ngx_http_mp4_module.c and ngx_mail_auth_http_module.c are compiled with -fsafe-c,
+# Only safe differs in four rules: ngx_file.c, ngx_safe_log.c, ngx_http_mp4_module.c and ngx_mail_auth_http_module.c are compiled with -fsafe-c,
 # nginx's own headers passed as -isystem (trusted, like a library) plus safe-c/types (the types file).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -30,10 +30,11 @@ fi
 if [ $V = safe ]; then
   # Rewrite the compile rules of the Safe C files (once; the rewrite is idempotent). -I becomes
   # -isystem so nginx's headers are trusted declarations; safe-c/types holds the types files.
-  perl -0pi -e 's{\$\(CC\) -c \$\(CFLAGS\) \$\(CORE_INCS\) \$\(HTTP_INCS\) \\\n(\t\t-o objs-safe/src/http/modules/ngx_http_mp4_module\.o)}{\$(CC) -c \$(CFLAGS) -fsafe-c \$(SAFE_C_FLAGS) -I safe-c/types \$(subst -I ,-isystem ,\$(CORE_INCS) \$(HTTP_INCS)) \\\n$1}' objs-$V/Makefile
-  perl -0pi -e 's{\$\(CC\) -c \$\(CFLAGS\) \$\(CORE_INCS\) \\\n(\t\t-o objs-safe/src/core/ngx_file\.o)}{\$(CC) -c \$(CFLAGS) -fsafe-c \$(SAFE_C_FLAGS) -I safe-c/types \$(subst -I ,-isystem ,\$(CORE_INCS)) \\\n$1}' objs-$V/Makefile
-  perl -0pi -e 's{\$\(CC\) -c \$\(CFLAGS\) \$\(CORE_INCS\) \$\(MAIL_INCS\) \\\n(\t\t-o objs-safe/src/mail/ngx_mail_auth_http_module\.o)}{\$(CC) -c \$(CFLAGS) -fsafe-c \$(SAFE_C_FLAGS) -I safe-c/types \$(subst -I ,-isystem ,\$(CORE_INCS) \$(MAIL_INCS)) \\\n$1}' objs-$V/Makefile
-  [ $(grep -c -- '-fsafe-c' objs-$V/Makefile) = 3 ] || { echo "rule rewrite failed"; exit 1; }
+  perl -0pi -e 's{\$\(CC\) -c \$\(CFLAGS\) \$\(CORE_INCS\) \$\(HTTP_INCS\) \\\n(\t\t-o objs-safe/src/http/modules/ngx_http_mp4_module\.o)}{\$(CC) -c \$(CFLAGS) -fsafe-c \$(SAFE_C_FLAGS) -I safe-c/types -iquote src/core \$(subst -I ,-isystem ,\$(CORE_INCS) \$(HTTP_INCS)) \\\n$1}' objs-$V/Makefile
+  perl -0pi -e 's{\$\(CC\) -c \$\(CFLAGS\) \$\(CORE_INCS\) \\\n(\t\t-o objs-safe/src/core/ngx_file\.o)}{\$(CC) -c \$(CFLAGS) -fsafe-c \$(SAFE_C_FLAGS) -I safe-c/types -iquote src/core \$(subst -I ,-isystem ,\$(CORE_INCS)) \\\n$1}' objs-$V/Makefile
+  perl -0pi -e 's{\$\(CC\) -c \$\(CFLAGS\) \$\(CORE_INCS\) \\\n(\t\t-o objs-safe/src/core/ngx_safe_log\.o)}{\$(CC) -c \$(CFLAGS) -fsafe-c \$(SAFE_C_FLAGS) -I safe-c/types -iquote src/core \$(subst -I ,-isystem ,\$(CORE_INCS)) \\\n$1}' objs-$V/Makefile
+  perl -0pi -e 's{\$\(CC\) -c \$\(CFLAGS\) \$\(CORE_INCS\) \$\(MAIL_INCS\) \\\n(\t\t-o objs-safe/src/mail/ngx_mail_auth_http_module\.o)}{\$(CC) -c \$(CFLAGS) -fsafe-c \$(SAFE_C_FLAGS) -I safe-c/types -iquote src/core \$(subst -I ,-isystem ,\$(CORE_INCS) \$(MAIL_INCS)) \\\n$1}' objs-$V/Makefile
+  [ $(grep -c -- '-fsafe-c' objs-$V/Makefile) = 4 ] || { echo "rule rewrite failed"; exit 1; }
 fi
 # Ownership checking is on. SAFE_C_FLAGS="-mllvm -safe-c-ownership=false" is a reduced mode: without
 # ownership an integer passed where a variadic %V reads a pointer, or a void * callback cast, is not refused.
