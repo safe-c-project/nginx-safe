@@ -29,6 +29,11 @@ ngx_uint_t             ngx_test_config;
 ngx_uint_t             ngx_dump_config;
 ngx_uint_t             ngx_quiet_mode;
 
+/* ngx_file.c's temp file numbers, here because ngx_file.c is built as Safe C */
+static ngx_atomic_t    temp_number = 0;
+ngx_atomic_t          *ngx_temp_number = &temp_number;
+ngx_atomic_int_t       ngx_random_number = 123456;
+
 
 /* STUB NAME */
 static ngx_connection_t  dumb;

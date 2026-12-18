@@ -47,6 +47,9 @@
 #ifndef __unsafe_forge_single
 #define __unsafe_forge_single(T, P) ((T) (P))
 #endif
+#ifndef __unsafe_forge_null_terminated
+#define __unsafe_forge_null_terminated(T, P) ((T) (P))
+#endif
 #ifndef __unsafe_forge_bidi_indexable
 #define __unsafe_forge_bidi_indexable(T, P, S) ((T) (P))
 #endif

@@ -117,4 +117,90 @@ ssize_t ngx_read_file(ngx_file_t *file, u_char *__counted_by(size) buf, size_t s
 void *_Nullable _In_pool ngx_palloc(ngx_pool_t *pool, size_t size) __attribute__((malloc, alloc_size(2)));
 void *_Nullable _In_pool ngx_pnalloc(ngx_pool_t *pool, size_t size) __attribute__((malloc, alloc_size(2)));
 void *_Nullable _In_pool _Zeroed ngx_pcalloc(ngx_pool_t *pool, size_t size) __attribute__((malloc, alloc_size(2)));
+/* ngx_alloc is malloc with a log message on failure; ngx_free is free */
+void *_Owned _Nullable ngx_alloc(size_t size, ngx_log_t *log) __attribute__((malloc, alloc_size(1)));
+/* writes at most max bytes to buf */
+u_char *ngx_snprintf(u_char *__counted_by(max) buf, size_t max, const char *fmt, ...);
+ngx_int_t ngx_atoi(u_char *__counted_by(n) line, size_t n);
+/* writes the hashed levels into the len bytes of file */
+void ngx_create_hashed_filename(ngx_path_t *path, u_char *__counted_by(len) file, size_t len);
+/* conf handlers return NGX_CONF_OK (null), NGX_CONF_ERROR or a static message */
+char *_Nullable ngx_conf_set_path_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+char *_Nullable ngx_conf_set_access_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+/* from ngx_file.h. data is the owning module's and only compared; conf_file is
+   the configuration file name, read only by log messages */
+typedef struct {
+    ngx_str_t                  name;
+    size_t                     len;
+    size_t                     level[NGX_MAX_PATH_LEVEL];
+    ngx_path_manager_pt        manager;
+    ngx_path_purger_pt         purger;
+    ngx_path_loader_pt         loader;
+    void                      *_Unchecked _Nullable data;
+    u_char                    *_Unchecked _Nullable conf_file;
+    ngx_uint_t                 line;
+} ngx_path_t;
+
+/* from ngx_file.h; warn is a string literal */
+typedef struct {
+    ngx_file_t                 file;
+    off_t                      offset;
+    ngx_path_t                *path;
+    ngx_pool_t                *pool;
+    char                      *_Static warn;
+    ngx_uint_t                 access;
+    unsigned                   log_level:8;
+    unsigned                   persistent:1;
+    unsigned                   clean:1;
+    unsigned                   thread_write:1;
+} ngx_temp_file_t;
+
+/* from ngx_file.h, unchanged */
+typedef struct {
+    ngx_uint_t                 access;
+    ngx_uint_t                 path_access;
+    time_t                     time;
+    ngx_fd_t                   fd;
+    unsigned                   create_path:1;
+    unsigned                   delete_file:1;
+    ngx_log_t                 *log;
+} ngx_ext_rename_file_t;
+
+typedef struct {
+    off_t                      size;
+    size_t                     buf_size;
+    ngx_uint_t                 access;
+    time_t                     time;
+    ngx_log_t                 *log;
+} ngx_copy_file_t;
+
+/* data is set and read back by ngx_walk_tree only inside __unsafe helpers */
+struct ngx_tree_ctx_s {
+    off_t                      size;
+    off_t                      fs_size;
+    ngx_uint_t                 access;
+    time_t                     mtime;
+
+    ngx_tree_init_handler_pt   init_handler;
+    ngx_tree_handler_pt        file_handler;
+    ngx_tree_handler_pt        pre_tree_handler;
+    ngx_tree_handler_pt        post_tree_handler;
+    ngx_tree_handler_pt        spec_handler;
+
+    void                      *_Unchecked _Nullable data;
+    size_t                     alloc;
+
+    ngx_log_t                 *log;
+};
+
+/* name->data may be set to a block of cycle->pool (ngx_get_full_name) */
+ngx_int_t ngx_conf_full_name(ngx_cycle_t *cycle, ngx_str_t *name, ngx_uint_t conf_prefix);
+/* dir keeps the DIR * that ngx_close_dir (closedir) frees */
+ngx_int_t ngx_open_dir(ngx_str_t *name, ngx_dir_t *dir);
+ngx_int_t ngx_read_dir(ngx_dir_t *dir);
+/* the result is a block of p with size bytes of data */
+ngx_pool_cleanup_t *_Nullable ngx_pool_cleanup_add(ngx_pool_t *p, size_t size);
+ngx_fd_t ngx_open_tempfile(u_char *name, ngx_uint_t persistent, ngx_uint_t access);
+ngx_int_t ngx_set_file_time(u_char *name, ngx_fd_t fd, time_t s);
+ssize_t ngx_write_chain_to_file(ngx_file_t *file, ngx_chain_t *in, off_t offset, ngx_pool_t *pool);
 #endif
