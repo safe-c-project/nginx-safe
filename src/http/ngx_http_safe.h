@@ -171,6 +171,26 @@ ngx_http_main_unref(ngx_http_request_t *mr)
 }
 
 
+/*
+ * Takes one more reference of the main request mr. count is a 16-bit field:
+ * one past 65535 wraps to zero, and the next drop would free a request that
+ * still has holders. nginx's own subrequest limit stops well before it
+ * (ngx_http_subrequest refuses above 65535 - 1000); a reference taken
+ * elsewhere is not limited, so stop here too.
+ */
+NGX_SAFE_FN void
+ngx_http_main_ref(ngx_http_request_t *mr)
+{
+    if (mr->count >= 65535) {
+        NGX_SAFE_LOG(NGX_LOG_ALERT, mr->connection->log, 0,
+                      "http request count is too large");
+        ngx_abort();
+    }
+
+    mr->count++;
+}
+
+
 NGX_SAFE_END
 
 #ifndef __SAFE_C__

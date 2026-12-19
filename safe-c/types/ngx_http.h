@@ -126,15 +126,17 @@ typedef struct {
     time_t                            last_modified_time;
 } ngx_http_headers_out_t;
 
+/* a request's body: it and all its parts (temp file, chain links, buffer
+   structs, the buffer read into, the chunked state) are blocks of r->pool */
 typedef struct {
-    ngx_temp_file_t                  *_Nullable temp_file;
-    ngx_chain_t                      *_Nullable bufs;
-    ngx_buf_t                        *_Nullable buf;
+    ngx_temp_file_t                  *_Nullable _In_pool temp_file;
+    ngx_chain_t                      *_Nullable _In_pool bufs;
+    ngx_buf_t                        *_Nullable _In_pool buf;
     off_t                             rest;
     off_t                             received;
-    ngx_chain_t                      *_Nullable free;
+    ngx_chain_t                      *_Nullable _In_pool free;
     ngx_chain_t                      *_Nullable _In_pool busy;
-    ngx_http_chunked_t               *_Nullable chunked;
+    ngx_http_chunked_t               *_Nullable _In_pool chunked;
     ngx_http_client_body_handler_pt   post_handler;
     unsigned                          filter_need_buffering:1;
     unsigned                          last_sent:1;
@@ -200,7 +202,7 @@ struct ngx_http_request_s {
     ngx_http_headers_in_t             headers_in;
     ngx_http_headers_out_t            headers_out;
 
-    ngx_http_request_body_t          *_Nullable request_body;
+    ngx_http_request_body_t          *_Nullable _In_pool request_body;
 
     time_t                            lingering_time;
     time_t                            start_sec;

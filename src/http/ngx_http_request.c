@@ -813,13 +813,16 @@ ngx_http_request_freed(const ngx_http_request_t *r)
 
 
 /* the main request's own posted request, kept in its ephemeral memory (the
-   parser's positions, not used once the request line is parsed) */
+   parser's positions, not used once the request line is parsed). nginx's
+   ngx_http_ephemeral() is the address of r->uri_start, one pointer field:
+   as a checked pointer it would be bounded by that field and trap on the
+   larger struct, so the struct over those fields is forged with its size */
 __unsafe static ngx_http_posted_request_t *
 ngx_http_terminal_posted_request(ngx_http_request_t *mr)
 {
     ngx_http_ephemeral_t  *e;
 
-    e = ngx_http_ephemeral(mr);
+    e = __unsafe_forge_single(ngx_http_ephemeral_t *, ngx_http_ephemeral(mr));
 
     return &e->terminal_posted_request;
 }
@@ -3701,7 +3704,7 @@ ngx_http_request_handler(ngx_event_t *ev)
                    "http run request: \"%V?%V\"", &r->uri, &r->args);
 
     if (c->close) {
-        r->main->count++;
+        ngx_http_main_ref(r->main);
         ngx_http_terminate_request(r, 0);
         ngx_http_run_posted_requests(c);
         return;
@@ -3967,7 +3970,7 @@ ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
         }
 
         if (ngx_http_post_request(pr, NULL) != NGX_OK) {
-            r->main->count++;
+            ngx_http_main_ref(r->main);
             ngx_http_terminate_request(r, 0);
             return;
         }

@@ -3,6 +3,10 @@
 # byte for byte, what each client gets back and what the access log says. Ordinary protocol use only,
 # all on 127.0.0.1. Covers static files, keepalive, pipelining, request bodies, subrequests (SSI and
 # auth_request, and SSI made while a body is discarded), large header buffers, 400/404/405/413/500 paths and clients closing mid-request.
+# Request bodies (ngx_http_request_body.c): a second server reads every body (client_body_early_read) and
+# echoes a body kept in memory in X-Body; content-length and chunked, small, to a temp file, split over
+# writes, pipelined after the body, 100-continue, 413, 400, 408 and closing mid-body; the first server
+# discards bodies (404, 405 + error_page, 413), keepalive after each.
 # Prints one table row per case; exits nonzero on any difference, trap or ASan report.
 set -uo pipefail
 T=$(cd "$(dirname "$0")" && pwd); R=$(cd "$T/../.." && pwd)
@@ -28,6 +32,9 @@ events { worker_connections 64; }
 http {
   log_format t '\$request|\$uri|\$args|\$status|\$body_bytes_sent|\$request_length|\$http_x_t';
   access_log logs/access.log t;
+  # whether the body went to a temp file (the file's name differs per build)
+  map \$request_body_file \$rbf { "" mem; default file; }
+  log_format b '\$request|\$status|\$request_length|\$http_x_t|\$request_body|\$rbf';
   client_header_buffer_size 1k;
   large_client_header_buffers 4 2k;
   client_max_body_size 100;
@@ -45,6 +52,19 @@ http {
     # a POST to a static file is 405 after its body is discarded; the error page is an SSI page,
     # so its include subrequests are made while the body is still being discarded
     location /discard/ { alias $W/; error_page 405 = /ssi/page.shtml; }
+    # a larger body discarded in several reads of the discard buffer, then keepalive
+    location /bigdisc/ { client_max_body_size 100k; }
+  }
+  # reads every request body before the phases run; a small buffer so larger bodies go to a temp file
+  server {
+    listen 127.0.0.1:$((p+10));
+    root $W;
+    client_body_early_read 1;
+    client_body_buffer_size 1k;
+    client_max_body_size 10k;
+    client_body_temp_path $d/body_temp;
+    access_log logs/access.log b;
+    add_header X-Body "\$request_body" always;
   }
 }
 C
@@ -73,9 +93,36 @@ send() {
 LONG=$(head -c 1500 /dev/zero | tr '\0' 'a')
 HUGE=$(head -c 3000 /dev/zero | tr '\0' 'b')
 H='Host: t\r\n'
+K2000=$(head -c 2000 /dev/zero | tr '\0' 'k')
+K3000=$(head -c 3000 /dev/zero | tr '\0' 'm')
+G="GET /index.html HTTP/1.1\r\n${H}X-T: next\r\nConnection: close\r\n\r\n"
 client() {
-  local c=$1 p=$2
+  local c=$1 p=$2 b=$(($2+10))
   case $c in
+    # bodies read (second server), then the next request on the same connection
+    rbsmall)    send $b "POST /index.html HTTP/1.1\r\n${H}Content-Length: 11\r\nX-T: rbs\r\n\r\nhello world" @0.3 "$G" ;;
+    rbempty)    send $b "POST /index.html HTTP/1.1\r\n${H}Content-Length: 0\r\nX-T: rbe\r\n\r\n" @0.3 "$G" ;;
+    rbsplit)    send $b "POST /index.html HTTP/1.1\r\n${H}Content-Length: 20\r\nX-T: rbsp\r\n\r\nabcde" @0.2 "fghij" @0.2 "klmno" @0.2 "pqrst" @0.3 "$G" ;;
+    rbchunked)  send $b "POST /index.html HTTP/1.1\r\n${H}Transfer-Encoding: chunked\r\nX-T: rbc\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: 1\r\n\r\n" @0.3 "$G" ;;
+    rbchunksplit) send $b "POST /index.html HTTP/1.1\r\n${H}Transfer-Encoding: chunked\r\nX-T: rbcs\r\n\r\n" @0.2 "a\r\n01234" @0.2 "56789\r\n3" @0.2 "\r\nabc\r\n0\r" @0.2 "\n\r\n" @0.3 "$G" ;;
+    rblarge)    send $b "POST /index.html HTTP/1.1\r\n${H}Content-Length: 6000\r\nX-T: rbl\r\n\r\n$K2000" @0.2 "$K2000" @0.2 "$K2000" @0.3 "$G" ;;
+    rbchunklarge) send $b "POST /index.html HTTP/1.1\r\n${H}Transfer-Encoding: chunked\r\nX-T: rbcl\r\n\r\nbb8\r\n$K3000\r\n" @0.2 "7d0\r\n$K2000\r\n" @0.2 "0\r\n\r\n" @0.3 "$G" ;;
+    rbpipe)     send $b "POST /index.html HTTP/1.1\r\n${H}Content-Length: 5\r\nX-T: rbp\r\n\r\nhelloGET /sub/part.txt HTTP/1.1\r\n${H}X-T: rbp2\r\nConnection: close\r\n\r\n" ;;
+    rbchunkpipe) send $b "POST /index.html HTTP/1.1\r\n${H}Transfer-Encoding: chunked\r\nX-T: rbcp\r\n\r\n" @0.3 "5\r\nhello\r\n0\r\n\r\nGET /sub/part.txt HTTP/1.1\r\n${H}X-T: rbcp2\r\nConnection: close\r\n\r\n" ;;
+    rbexpect)   send $b "POST /index.html HTTP/1.1\r\n${H}Content-Length: 5\r\nExpect: 100-continue\r\nX-T: rbx\r\n\r\n" @0.3 "hello" @0.3 "$G" ;;
+    rb413)      send $b "POST /index.html HTTP/1.1\r\n${H}Content-Length: 20000\r\nX-T: rb413\r\n\r\nabc" @0.3 "$G" ;;
+    rbchunk413) send $b "POST /index.html HTTP/1.1\r\n${H}Transfer-Encoding: chunked\r\nX-T: rbc413\r\n\r\n4e20\r\nabc" @0.3 "$G" ;;
+    rbbadchunk) send $b "POST /index.html HTTP/1.1\r\n${H}Transfer-Encoding: chunked\r\nX-T: rbbad\r\n\r\nzz\r\nhello\r\n" @0.3 "$G" ;;
+    rbclose)    send $b "POST /index.html HTTP/1.1\r\n${H}Content-Length: 3000\r\nX-T: rbcl\r\n\r\n$K2000" @0.2 "#" ;;
+    rbchunkclose) send $b "POST /index.html HTTP/1.1\r\n${H}Transfer-Encoding: chunked\r\nX-T: rbcc\r\n\r\n10\r\nabc" @0.2 "#" ;;
+    rbtimeout)  send $b "POST /index.html HTTP/1.1\r\n${H}Content-Length: 10\r\nX-T: rbto\r\n\r\nabc" @2.5 ;;
+    # bodies discarded (first server), then the next request
+    disc404)    send $p "POST /missing HTTP/1.1\r\n${H}Content-Length: 11\r\nX-T: d404\r\n\r\nhello" @0.2 " world" @0.3 "$G" ;;
+    disclarge)  send $p "POST /bigdisc/missing HTTP/1.1\r\n${H}Content-Length: 9000\r\nX-T: dl\r\n\r\n$K3000" @0.2 "$K3000" @0.2 "$K3000" @0.3 "$G" ;;
+    discchunk)  send $p "POST /discard/index.html HTTP/1.1\r\n${H}Transfer-Encoding: chunked\r\nX-T: dc\r\n\r\n5\r\nhel" @0.3 "lo\r\n0\r\n\r\n" @0.3 "$G" ;;
+    discchunkpipe) send $p "POST /missing HTTP/1.1\r\n${H}Transfer-Encoding: chunked\r\nX-T: dcp\r\n\r\n5\r\nhe" @0.3 "llo\r\n0\r\n\r\nGET /sub/part.txt HTTP/1.1\r\n${H}X-T: dcp2\r\nConnection: close\r\n\r\n" ;;
+    disc413)    send $p "POST /index.html HTTP/1.1\r\n${H}Content-Length: 5000\r\nX-T: d413\r\n\r\n$K2000" @0.3 "$K3000" @0.3 "$G" ;;
+    discexpect) send $p "POST /missing HTTP/1.1\r\n${H}Content-Length: 5\r\nExpect: 100-continue\r\nX-T: dx\r\n\r\n" @0.3 "hello" @0.3 "$G" ;;
     static)     send $p "GET /index.html HTTP/1.1\r\n${H}Connection: close\r\n\r\n" ;;
     big)        send $p "GET /big.txt HTTP/1.1\r\n${H}Connection: close\r\n\r\n" ;;
     http10)     send $p "GET /index.html HTTP/1.0\r\n\r\n" ;;
@@ -117,7 +164,10 @@ client() {
 }
 CASES="static big http10 keepalive idle pipelined split body chunked toolarge notfound badline nohost
  badte duphost longline longhdr pipelong hugehdr hugeline ssi authok authbroken authkeep closehdr
- closebody closeline closeidle timeout discardssi closediscard"
+ closebody closeline closeidle timeout discardssi closediscard
+ rbsmall rbempty rbsplit rbchunked rbchunksplit rblarge rbchunklarge rbpipe rbchunkpipe rbexpect rb413
+ rbchunk413 rbbadchunk rbclose rbchunkclose rbtimeout disc404 disclarge discchunk discchunkpipe disc413
+ discexpect"
 
 port=18300
 for v in $VARIANTS; do run $v $port; port=$((port+1)); done
@@ -136,7 +186,7 @@ norm() { LC_ALL=C sed -E 's/^Date: .*/Date: -/; s/nginx\/[0-9.]+/nginx/' "$1"; }
 same=0; total=0
 for c in $CASES; do
   total=$((total+1)); row="$c"; ok=1
-  [ -s "$OUT/$c.plain" ] || case $c in close*|timeout) ;; *) ok=0; row="$row | plain empty" ;; esac
+  [ -s "$OUT/$c.plain" ] || case $c in close*|timeout|rbclose|rbchunkclose|rbtimeout) ;; *) ok=0; row="$row | plain empty" ;; esac
   for v in safe asan; do
     if cmp -s <(norm "$OUT/$c.plain") <(norm "$OUT/$c.$v"); then row="$row | $v ok"; else ok=0; row="$row | $v DIFF"; fi
   done
@@ -144,7 +194,9 @@ for c in $CASES; do
 done
 for v in safe asan; do
   total=$((total+1))
-  if cmp -s <(sort "$T/run/http-plain/logs/access.log") <(sort "$T/run/http-$v/logs/access.log"); then
+  # a log that is missing or empty must not compare equal to another missing one
+  if [ -s "$T/run/http-plain/logs/access.log" ] && [ -s "$T/run/http-$v/logs/access.log" ] &&
+     cmp -s <(sort "$T/run/http-plain/logs/access.log") <(sort "$T/run/http-$v/logs/access.log"); then
     same=$((same+1)); echo "access.log $v | ok"; else echo "access.log $v | DIFF"; fi
 done
 echo "match $same/$total"

@@ -29,7 +29,8 @@ if [ ! -f objs-$V/Makefile ]; then
 fi
 # The Safe C files, each with the include variables of its Makefile rule.
 SAFE_FILES="src/core/ngx_safe_log:CORE src/mail/ngx_mail_handler:MAIL src/mail/ngx_mail_auth_http_module:MAIL
- src/mail/ngx_mail_proxy_module:MAIL src/http/ngx_http_request:HTTP"
+ src/mail/ngx_mail_proxy_module:MAIL src/http/ngx_http_request:HTTP
+ src/http/ngx_http_request_body:HTTP"
 if [ $V = safe ]; then
   # Rewrite the compile rules of the Safe C files (once; the rewrite is idempotent). -I becomes
   # -isystem so nginx's headers are trusted declarations; safe-c/types holds the types files.
